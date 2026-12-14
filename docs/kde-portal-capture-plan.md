@@ -1,6 +1,6 @@
 # KDE Plasma capture backend plan
 
-Status: Phase 0+1+2+3 implemented and verified on Kubuntu 26.04 (2026-12-14).
+Status: Phase 0+1+2+3 implemented and verified on Kubuntu 26.04 (2026-12-14); display switching via per-display portal restore tokens verified (tag `v2.0.0+kde6`).
 Target: Kubuntu 26.04, KDE Plasma 6.6 Wayland, xdg-desktop-portal 1.21, PipeWire 1.6.
 
 ## Verified on the target system
@@ -95,6 +95,20 @@ Consequence: capture must be rewritten as a ScreenCast-portal + PipeWire backend
   offered). Why gated: this hybrid host renders on the Intel iGPU (KWin
   allocates the dmabufs there), so NVENC on the discrete GPU cannot import
   them cross-device, while iGPU VA-API can.
+- **Display switching fixed (2026-12-14, tag `v2.0.0+kde6`)**: portal
+  restore tokens are opaque and silently restore whichever monitor they
+  were minted for (SelectSources has no "pick output X" option), so the
+  backend now caches tokens per display (`portal-restore-token.<id>`),
+  plus a `.display` sidecar naming the legacy single-file token's monitor,
+  written at stream identification. Requesting a display with no cached
+  token withholds the token and prompts once in the KWin dialog; that
+  display then reconnects silently. A cached token explicitly rejected by
+  the portal is discarded and the bring-up retries tokenless; waits
+  interrupted by stop (`-4`) never discard. Verified: uncached DP-5
+  prompted once → `actual=DP-5`; viewer switches DP-5↔eDP-1
+  (`POST /api/sessions/<id>/display`) silent both ways with
+  `actualDisplay` tracking; cursor-toggle restarts reuse the current
+  display's token.
 - Not yet done: virtual displays (host-model change), DPMS wake.
 
 ## Architecture
