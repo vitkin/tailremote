@@ -20,10 +20,23 @@ Consequence: capture must be rewritten as a ScreenCast-portal + PipeWire backend
 
 - Phase 0 (backend split) and Phase 1 (portal + MemFd SHM streaming) are
   implemented in the `vitkin/tailremote` fork, branch `main`, tagged
-  `v2.0.0+kde1` (commit `cb9a7dc`).
-- Pacstall package `tailremote 2.0.0+kde1-pacstall1` builds and installs
+  `v2.0.0+kde2` (stream-output identification added after the browser E2E).
+- Pacstall package `tailremote 2.0.0+kde2-pacstall1` builds and installs
   from that tag (`libsystemd-dev` build dep, `libsystemd0` runtime dep);
   `dpkg -V` clean, user unit at `/usr/lib/systemd/user/tailremote-host.service`.
+- **Browser E2E verified (2026-12-14)**: `tailremote up --direct --allow-local`
+  on localhost, viewer connected with no portal prompt (restore token),
+  live desktop streamed smoothly, no errors. Known deviations found:
+  - Viewer-requested display is a hint only — the restore token's monitor
+    (DP-5) streamed even when eDP-1 was selected, while the viewer UI
+    still labelled the session eDP-1. Fixed diagnostically in kde2: the
+    backend now matches stream position/size to the enumerated output
+    and logs `[portal] WARNING: stream is DP-5 ... but display eDP-1 was
+    requested`. The viewer label itself still shows the requested id
+    (cosmetic; fixing needs host/API plumbing for the actual output).
+  - No desktop "show cursor" option in the viewer: upstream sends
+    `showCursor:false` for desktop sessions (host cursor only in touch
+    mode); the toggle works at the capture/API level (harness-verified).
 - `tailremote status` reports `backend=portal, screencast-portal=ok`;
   `/api/status` lists eDP-1 / DP-3 / DP-5 with correct resolutions.
 - Live capture verified: first connection shows the KDE share dialog and
@@ -158,8 +171,8 @@ Mirror `tr_capture_hypr.c` state machine:
 - Wayland xdg-output display enumeration; DBus portal handshake with restore token; PipeWire stream requesting MemFd only; embedded/hidden cursor; encode worker; settle; idle inhibit; clean error messages.
 - Acceptance on Kubuntu 26.04 KDE:
   - `tailremote status` lists real monitors with names/resolution/position/scale. ✅
-  - First viewer connection triggers KDE "Share screen" dialog; after selection, viewer shows live desktop. ✅ (capture-level verified; full WebRTC viewer E2E still to be re-checked in a browser)
-  - Second session reuses restore token (no dialog) while token valid; cancel dialog yields clear failure and host stays healthy. ✅ token reuse verified; cancel path implemented, not re-tested live
+  - First viewer connection triggers KDE "Share screen" dialog; after selection, viewer shows live desktop. ✅ browser E2E 2026-12-14 (smooth live video; token minted in earlier harness run, so no dialog appeared during E2E)
+  - Second session reuses restore token (no dialog) while token valid; cancel dialog yields clear failure and host stays healthy. ✅ token reuse verified in E2E; cancel path implemented, not re-tested live
   - Static screen does not spin CPU; target fps respected; stop/disconnect releases portal session and PipeWire fd. ✅ frame pacing + clean stop verified in capture harness
   - `showCursor` true/false behaves correctly before start; runtime toggle restarts stream silently. ✅
   - `ctest` still passes; `-Wall -Wextra -Werror` clean. ✅
