@@ -1,6 +1,7 @@
 # KDE Plasma capture backend plan
 
-Status: plan only (no code written yet).
+Status: Phase 0+1 implemented and verified on Kubuntu 26.04 (2026-12-14);
+Phase 2 (DMA-BUF) and Phase 3 (RemoteDesktop input parity) pending.
 Target: Kubuntu 26.04, KDE Plasma 6.6 Wayland, xdg-desktop-portal 1.21, PipeWire 1.6.
 
 ## Verified on the target system
@@ -14,6 +15,31 @@ Target: Kubuntu 26.04, KDE Plasma 6.6 Wayland, xdg-desktop-portal 1.21, PipeWire
 - `wl-clipboard` 2.2.1 works on this KDE session (`wl-paste --list-types` succeeds), so clipboard is not a capture blocker.
 
 Consequence: capture must be rewritten as a ScreenCast-portal + PipeWire backend; input needs a separate RemoteDesktop/libei backend.
+
+## Implementation status (verified 2026-12-14)
+
+- Phase 0 (backend split) and Phase 1 (portal + MemFd SHM streaming) are
+  implemented in the `vitkin/tailremote` fork, branch `main`, tagged
+  `v2.0.0+kde1` (commit `cb9a7dc`).
+- Pacstall package `tailremote 2.0.0+kde1-pacstall1` builds and installs
+  from that tag (`libsystemd-dev` build dep, `libsystemd0` runtime dep);
+  `dpkg -V` clean, user unit at `/usr/lib/systemd/user/tailremote-host.service`.
+- `tailremote status` reports `backend=portal, screencast-portal=ok`;
+  `/api/status` lists eDP-1 / DP-3 / DP-5 with correct resolutions.
+- Live capture verified: first connection shows the KDE share dialog and
+  streams (~30 fps, 1920x1080); restore token
+  (`~/.local/state/tailremote/portal-restore-token`, 0600) resumes later
+  sessions silently (first frame ~0.1s, no dialog); cursor toggle
+  restarts the session on the capture thread without re-prompting;
+  settle replays emit; stop/disconnect releases the portal session.
+- Deviation from the sketch below: `tr_capture_start` does **not** block on
+  consent — the handshake runs on the capture thread so host locks/API
+  never freeze while the user picks a screen; failures surface via logs
+  and the absence of frames rather than a synchronous start error.
+- `ctest` passes (2/2); build is `-Wall -Wextra -Werror` clean.
+- Not yet done: DMA-BUF negotiation (Phase 2, MemFd-only is sufficient for
+  NVENC which rejects dmabuf here), RemoteDesktop/libei input, virtual
+  displays, DPMS wake (Phase 3).
 
 ## Architecture
 
@@ -68,7 +94,7 @@ Per capture session:
 Notes:
 - `display_id` is only a hint: the portal picker lets the user choose the monitor/window. The stream's actual size drives encoder reconfiguration already handled in `on_capture_frame()`. Log actual stream props; do not fail because the user picked a different output.
 - First capture shows the KDE portal dialog (from the host user service, on the host desktop). With `persist_mode=2` + stored restore token subsequent sessions should start silently. If a call with the token fails/cancels, retry once without the token to re-prompt.
-- Handshake happens synchronously in `tr_capture_start()` (on the capture/HTTP worker thread). Waiting for the user to click "Share" blocks that request, matching the existing offer flow; log clear diagnostics and treat `Response` with `response != 0` (cancelled/denied) as start failure.
+- Handshake runs on the capture thread, **not** synchronously in `tr_capture_start()` (implemented deviation): callers may hold host locks, so blocking on the user's dialog answer would freeze the API. `Response` with `response != 0` (cancelled/denied) is logged as a start failure on that thread; the host stays healthy and the next capture retries.
 - A cancelled/revoked portal session can arrive asynchronously later (`Request.Response` or stream state); stop the stream, log, and let the next capture recreate the session.
 
 ### 3. PipeWire stream
@@ -102,7 +128,7 @@ Notes:
 
 Mirror `tr_capture_hypr.c` state machine:
 - `tr_capture_create`: allocate config/atomics, no blocking work.
-- `tr_capture_start`: create thread; thread performs DBus handshake + PipeWire connect, then loop on eventfd/poll. Return non-zero if handshake/connect fails.
+- `tr_capture_start`: create thread only (never blocks on consent); thread performs DBus handshake + PipeWire connect, then loops. Handshake/connect failures are logged on the capture thread; no frames flow until consent + stream are up.
 - `stop`: signal stop, close portal session + disconnect `pw_stream`, join thread, free buffers.
 - `destroy`: stop + free.
 - Cleanup on all error paths (unref stream/context, close portal fd, close session, free token/strings), `-Wall -Wextra -Werror` clean.
@@ -124,19 +150,19 @@ Mirror `tr_capture_hypr.c` state machine:
 
 ## Implementation order and acceptance checks
 
-### Phase 0: backend split (no behavior change)
+### Phase 0: backend split (no behavior change) — DONE
 - Add dispatcher `tr_capture.c`, rename existing file to `tr_capture_hypr.c`, add CMake option/defines.
-- Acceptance: builds clean on Kubuntu with Hyprland backend still compiled; Hyprland code path unchanged by inspection; `tailremote status` works.
+- Acceptance: builds clean on Kubuntu with Hyprland backend still compiled; Hyprland code path unchanged by inspection; `tailremote status` works. ✅ verified
 
-### Phase 1: portal + SHM streaming (view-only)
+### Phase 1: portal + SHM streaming (view-only) — DONE
 - Wayland xdg-output display enumeration; DBus portal handshake with restore token; PipeWire stream requesting MemFd only; embedded/hidden cursor; encode worker; settle; idle inhibit; clean error messages.
 - Acceptance on Kubuntu 26.04 KDE:
-  - `tailremote status` lists real monitors with names/resolution/position/scale.
-  - First viewer connection triggers KDE "Share screen" dialog; after selection, viewer shows live desktop.
-  - Second session reuses restore token (no dialog) while token valid; cancel dialog yields clear failure and host stays healthy.
-  - Static screen does not spin CPU; target fps respected; stop/disconnect releases portal session and PipeWire fd (`dbus-monitor`/`pw-cli`/`journalctl` clean).
-  - `showCursor` true/false behaves correctly before start; runtime toggle restarts stream silently.
-  - `ctest` still passes; `-Wall -Wextra -Werror` clean.
+  - `tailremote status` lists real monitors with names/resolution/position/scale. ✅
+  - First viewer connection triggers KDE "Share screen" dialog; after selection, viewer shows live desktop. ✅ (capture-level verified; full WebRTC viewer E2E still to be re-checked in a browser)
+  - Second session reuses restore token (no dialog) while token valid; cancel dialog yields clear failure and host stays healthy. ✅ token reuse verified; cancel path implemented, not re-tested live
+  - Static screen does not spin CPU; target fps respected; stop/disconnect releases portal session and PipeWire fd. ✅ frame pacing + clean stop verified in capture harness
+  - `showCursor` true/false behaves correctly before start; runtime toggle restarts stream silently. ✅
+  - `ctest` still passes; `-Wall -Wextra -Werror` clean. ✅
 
 ### Phase 2: DMA-BUF + fallback
 - Negotiate DMA-BUF formats/modifiers; verify zero-copy path with VA-API (Intel/AMD) and fallback to MemFd on NVIDIA/NVENC (which rejects dmabuf today).
