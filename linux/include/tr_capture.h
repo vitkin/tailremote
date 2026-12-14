@@ -83,6 +83,10 @@ int tr_capture_start(tr_capture_t *cap);
 void tr_capture_stop(tr_capture_t *cap);
 void tr_capture_set_show_cursor(tr_capture_t *cap, bool show);
 void tr_capture_disable_dmabuf(tr_capture_t *cap);
+/* Copy the id of the output actually being captured ("" when unknown).
+ * On the portal backend the user dialog / restore token may select a
+ * different output than the requested display_id. */
+void tr_capture_actual_display_id(tr_capture_t *cap, char *out, size_t out_size);
 void tr_capture_request_settle(tr_capture_t *cap);
 void tr_capture_destroy(tr_capture_t *cap);
 

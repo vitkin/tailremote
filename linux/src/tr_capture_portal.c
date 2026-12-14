@@ -1348,7 +1348,9 @@ static int portal_pw_start(tr_capture_t *cap) {
  * whenever the token was minted for a different monitor. */
 static void portal_identify_stream(tr_capture_t *cap) {
     portal_session_t *ps = &cap->ps;
+    pthread_mutex_lock(&cap->frame_mu);
     cap->actual_display_id[0] = '\0';
+    pthread_mutex_unlock(&cap->frame_mu);
     if (!ps->res_has_stream) {
         return;
     }
@@ -1379,7 +1381,9 @@ static void portal_identify_stream(tr_capture_t *cap) {
     }
 
     if (actual) {
+        pthread_mutex_lock(&cap->frame_mu);
         snprintf(cap->actual_display_id, sizeof(cap->actual_display_id), "%s", actual);
+        pthread_mutex_unlock(&cap->frame_mu);
         if (cap->display_id[0] && strcmp(actual, cap->display_id) != 0) {
             fprintf(stderr,
                     "[portal] WARNING: stream is %s (%ux%u @ %d,%d) but display "
@@ -1762,6 +1766,15 @@ static void portal_disable_dmabuf(tr_capture_t *cap) {
     (void)cap;
 }
 
+static void portal_actual_display_id(tr_capture_t *cap, char *out, size_t out_size) {
+    if (!cap || !out || out_size == 0) {
+        return;
+    }
+    pthread_mutex_lock(&cap->frame_mu);
+    snprintf(out, out_size, "%s", cap->actual_display_id);
+    pthread_mutex_unlock(&cap->frame_mu);
+}
+
 static void portal_request_settle(tr_capture_t *cap) {
     if (!cap) {
         return;
@@ -1836,6 +1849,7 @@ const tr_capture_backend_t tr_capture_backend_portal = {
     .stop            = portal_stop_capture,
     .set_show_cursor = portal_set_show_cursor,
     .disable_dmabuf  = portal_disable_dmabuf,
+    .actual_display_id = portal_actual_display_id,
     .request_settle  = portal_request_settle,
     .destroy         = portal_destroy,
 };

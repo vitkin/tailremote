@@ -1163,6 +1163,16 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
         tr_jb_kv_uint(&jb, "height", s->frame_height);
         tr_jb_kv_int(&jb, "fps", s->fps);
         tr_jb_kv_uint(&jb, "framesEncoded", atomic_load(&s->frames_encoded));
+        tr_jb_kv_str(&jb, "displayId", s->display_id);
+        {
+            char actual_disp[64] = {0};
+            if (s->cap) {
+                tr_capture_actual_display_id(s->cap, actual_disp, sizeof(actual_disp));
+            }
+            if (actual_disp[0]) {
+                tr_jb_kv_str(&jb, "actualDisplay", actual_disp);
+            }
+        }
         if (s->backend[0]) tr_jb_kv_str(&jb, "encoder", s->backend);
         tr_jb_kv_str(&jb, "capture", atomic_load(&s->capture_dmabuf) ? "dmabuf" : "shm");
         if (!s->direct) {
@@ -1759,6 +1769,16 @@ static void handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
                       rstats.target_bitrate_bps ? rstats.target_bitrate_bps : s->target_bitrate_bps);
         tr_jb_kv_uint(&jb, "maxBitrate", s->max_bitrate_bps);
         tr_jb_kv_int(&jb, "captureFps", s->fps);
+        tr_jb_kv_str(&jb, "requestedDisplay", s->display_id);
+        {
+            char actual_disp[64] = {0};
+            if (s->cap) {
+                tr_capture_actual_display_id(s->cap, actual_disp, sizeof(actual_disp));
+            }
+            if (actual_disp[0]) {
+                tr_jb_kv_str(&jb, "actualDisplay", actual_disp);
+            }
+        }
         tr_jb_kv_double(&jb, "totalEncodeTime", s->total_encode_sec);
         tr_jb_kv_str(&jb, "error", s->last_error);
         if (npath[0]) tr_jb_kv_str(&jb, "networkPath", npath);

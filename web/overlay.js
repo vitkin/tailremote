@@ -104,6 +104,7 @@ export function initOverlay({
   clearConnectOverlay,
   reveal,
   load,
+  onActualDisplay,
 }) {
   const stage = $('stage');
   const touchCursor = $('touchCursor');
@@ -239,6 +240,7 @@ export function initOverlay({
               if (getCurrent() !== session) return;
               hudPath = rec.networkPath || '';
               setRevealRelayState(hudPath);
+              onActualDisplay?.(rec.actualDisplay, rec.requestedDisplay);
             })
             .catch(() => {});
         }

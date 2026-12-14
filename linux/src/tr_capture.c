@@ -94,6 +94,15 @@ void tr_capture_disable_dmabuf(tr_capture_t *cap) {
     backend()->disable_dmabuf(cap);
 }
 
+void tr_capture_actual_display_id(tr_capture_t *cap, char *out, size_t out_size) {
+    if (out && out_size > 0) {
+        out[0] = '\0';
+    }
+    if (cap && backend()->actual_display_id) {
+        backend()->actual_display_id(cap, out, out_size);
+    }
+}
+
 void tr_capture_request_settle(tr_capture_t *cap) {
     backend()->request_settle(cap);
 }

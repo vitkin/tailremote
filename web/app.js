@@ -88,6 +88,26 @@ function startViewer() {
   const toolbar = $('toolbar');
   const panel = $('panel');
   let host, display, prefs, input, panels, transfer;
+  let actualDisplayName = null;
+
+  // Portal capture may stream a different output than requested (restore
+  // token wins); correct the toolbar label once the host reports it.
+  function applyActualDisplay(actualId, requestedId) {
+    if (!display || !host) return;
+    const baseId = requestedId || display.id;
+    const actual =
+      actualId && actualId !== baseId
+        ? host.displays?.find((d) => d.id === actualId)
+        : null;
+    const name = actual ? actual.name : display.id === baseId ? display.name : null;
+    if (!name || name === actualDisplayName) return;
+    actualDisplayName = name;
+    setLabel('displayButton', name);
+    document.title =
+      host.displays.length > 1
+        ? host.name + ' · ' + name + ' · TailRemote'
+        : host.name + ' · TailRemote';
+  }
   let hideTimer;
   let viewerHz = 60;
   let selectionGeneration = 0;
@@ -389,6 +409,7 @@ function startViewer() {
         ? host.name + ' · ' + display.name + ' · TailRemote'
         : host.name + ' · TailRemote';
     if (!touchViewer) zoom.setViewMode(prefs.view);
+    actualDisplayName = null;
     setLabel('displayButton', display.name);
     $('displayButton').title = t('toolbar.displayTitle');
     refreshBadges();
@@ -483,6 +504,7 @@ function startViewer() {
     clearConnectOverlay: () => clearConnectOverlay(),
     reveal,
     load,
+    onActualDisplay: applyActualDisplay,
   });
   initSession({
     touchViewer,
@@ -624,7 +646,7 @@ function startViewer() {
   });
   onLanguageChange(() => {
     if (display) {
-      setLabel('displayButton', display.name);
+      setLabel('displayButton', actualDisplayName || display.name);
       $('displayButton').title = t('toolbar.displayTitle');
     }
     refreshBadges();

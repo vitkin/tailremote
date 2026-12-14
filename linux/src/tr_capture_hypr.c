@@ -1784,6 +1784,14 @@ static void hypr_set_show_cursor(tr_capture_t *cap, bool show) {
     }
 }
 
+static void hypr_actual_display_id(tr_capture_t *cap, char *out, size_t out_size) {
+    /* Hyprland honors the requested target; display_id is set at create. */
+    if (!cap || !out || out_size == 0) {
+        return;
+    }
+    snprintf(out, out_size, "%s", cap->display_id);
+}
+
 static void hypr_disable_dmabuf(tr_capture_t *cap) {
     if (!cap) {
         return;
@@ -1827,6 +1835,7 @@ const tr_capture_backend_t tr_capture_backend_hypr = {
     .stop            = hypr_stop,
     .set_show_cursor = hypr_set_show_cursor,
     .disable_dmabuf  = hypr_disable_dmabuf,
+    .actual_display_id = hypr_actual_display_id,
     .request_settle  = hypr_request_settle,
     .destroy         = hypr_destroy,
 };
