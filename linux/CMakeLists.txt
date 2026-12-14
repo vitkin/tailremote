@@ -100,7 +100,8 @@ set(TR_LINUX_SOURCES
   src/tr_encoder_nvenc.c
   src/tr_encoder_vaapi.c
   src/tr_encoder.c
-  src/tr_input_wayland.c
+  src/tr_input.c
+  src/tr_input_hypr.c
   src/tr_clipboard_wayland.c
   src/tr_wayland_dnd.c
   src/tr_drop_target_hypr.c
@@ -158,6 +159,12 @@ if(PIPEWIRE_FOUND AND LIBSYSTEMD_FOUND)
   target_sources(tailremote PRIVATE src/tr_capture_portal.c)
   target_compile_definitions(tailremote PRIVATE TAILREMOTE_HAS_PORTAL=1)
   target_link_libraries(tailremote PRIVATE PkgConfig::LIBSYSTEMD)
+endif()
+pkg_check_modules(LIBEI QUIET IMPORTED_TARGET libei-1.0)
+if(LIBSYSTEMD_FOUND AND LIBEI_FOUND)
+  target_sources(tailremote PRIVATE src/tr_input_portal.c)
+  target_compile_definitions(tailremote PRIVATE TAILREMOTE_HAS_EI_PORTAL=1)
+  target_link_libraries(tailremote PRIVATE PkgConfig::LIBEI PkgConfig::LIBSYSTEMD)
 endif()
 
 include(CTest)

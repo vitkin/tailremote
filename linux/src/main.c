@@ -1,5 +1,7 @@
 #include "tr_capture.h"
 #include "tr_encoder.h"
+#include "tr_input.h"
+#include "tr_input_backend.h"
 #include "tr_host.h"
 #include "tr_json.h"
 #include "tr_omarchy.h"
@@ -282,6 +284,13 @@ static void print_local_diagnostics(void) {
            tr_capture_portal_available() ? "ok" : "unavailable");
 #else
     printf("Capture:    backend=%s\n", tr_capture_backend_name());
+#endif
+#ifdef TAILREMOTE_HAS_EI_PORTAL
+    printf("Input:      backend=%s, remotedesktop-portal=%s\n",
+           tr_input_backend_name(),
+           tr_input_portal_available() ? "ok" : "unavailable");
+#else
+    printf("Input:      backend=%s\n", tr_input_backend_name());
 #endif
     printf("Logs:       journalctl --user -u tailremote-host.service -n 50 --no-pager\n");
 }

@@ -1,4 +1,6 @@
 #include "tr_input.h"
+#include "tr_input_backend.h"
+#include "tr_input_keys.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -17,44 +19,11 @@
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
 
-/* Linux evdev mouse button codes (<linux/input-event-codes.h>) */
-enum {
-    TR_BTN_LEFT   = 0x110,
-    TR_BTN_RIGHT  = 0x111,
-    TR_BTN_MIDDLE = 0x112,
-    TR_BTN_SIDE   = 0x113,
-    TR_BTN_EXTRA  = 0x114,
-};
-
-/* Standard XKB modifier masks matching our embedded US/evdev keymap */
-enum {
-    TR_XKB_MOD_SHIFT = 1u << 0,
-    TR_XKB_MOD_LOCK  = 1u << 1,
-    TR_XKB_MOD_CTRL  = 1u << 2,
-    TR_XKB_MOD_MOD1  = 1u << 3, /* Alt */
-    TR_XKB_MOD_MOD2  = 1u << 4, /* NumLock */
-    TR_XKB_MOD_MOD4  = 1u << 6, /* Super / Meta */
-};
-
-/* Linux evdev keycodes for modifier tracking */
-enum {
-    TR_KEY_LEFTCTRL   = 29,
-    TR_KEY_LEFTSHIFT  = 42,
-    TR_KEY_RIGHTSHIFT = 54,
-    TR_KEY_LEFTALT    = 56,
-    TR_KEY_CAPSLOCK   = 58,
-    TR_KEY_NUMLOCK    = 69,
-    TR_KEY_RIGHTCTRL  = 97,
-    TR_KEY_RIGHTALT   = 100,
-    TR_KEY_LEFTMETA   = 125,
-    TR_KEY_RIGHTMETA  = 126,
-};
-
 #define TR_INPUT_MAX_OUTPUTS 16
 
 typedef struct tr_input_output {
     bool in_use;
-    struct tr_input *owner;
+    struct tr_input_hypr *owner;
     uint32_t global_name;
     uint32_t version;
     struct wl_output *output;
@@ -74,7 +43,7 @@ static void destroy_output_proxy(tr_input_output_t *e) {
     e->version = 0u;
 }
 
-struct tr_input {
+struct tr_input_hypr {
     pthread_mutex_t lock;
 
     struct wl_display *display;
@@ -310,190 +279,6 @@ static uint32_t now_ms(void) {
     return (uint32_t)((uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL);
 }
 
-static bool key_bitset_get(const uint64_t bits[4], uint32_t keycode) {
-    if (keycode >= 256) {
-        return false;
-    }
-    return (bits[keycode >> 6] & (1ULL << (keycode & 63u))) != 0;
-}
-
-static void key_bitset_set(uint64_t bits[4], uint32_t keycode, bool down) {
-    if (keycode >= 256) {
-        return;
-    }
-    uint64_t mask = 1ULL << (keycode & 63u);
-    if (down) {
-        bits[keycode >> 6] |= mask;
-    } else {
-        bits[keycode >> 6] &= ~mask;
-    }
-}
-
-static uint32_t dom_button_to_evdev(uint32_t button_index) {
-    switch (button_index) {
-    case 0: return TR_BTN_LEFT;
-    case 1: return TR_BTN_MIDDLE;
-    case 2: return TR_BTN_RIGHT;
-    case 3: return TR_BTN_SIDE;
-    case 4: return TR_BTN_EXTRA;
-    default: return 0;
-    }
-}
-
-static uint32_t dom_code_to_evdev(const char *code) {
-    if (!code || !code[0]) {
-        return 0;
-    }
-
-    /* Fast path: KeyA..KeyZ */
-    if (strncmp(code, "Key", 3) == 0 && code[3] >= 'A' && code[3] <= 'Z' && code[4] == '\0') {
-        static const uint16_t k_letters[26] = {
-            30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,
-            49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44,
-        };
-        return k_letters[code[3] - 'A'];
-    }
-
-    /* Fast path: Digit0..Digit9 */
-    if (strncmp(code, "Digit", 5) == 0 && code[5] >= '0' && code[5] <= '9' && code[6] == '\0') {
-        return code[5] == '0' ? 11u : (uint32_t)(2 + (code[5] - '1'));
-    }
-
-    /* Fast path: Numpad0..Numpad9 */
-    if (strncmp(code, "Numpad", 6) == 0 && code[6] >= '0' && code[6] <= '9' && code[7] == '\0') {
-        static const uint16_t k_numpad[10] = {
-            82, 79, 80, 81, 75, 76, 77, 71, 72, 73,
-        };
-        return k_numpad[code[6] - '0'];
-    }
-
-    /* Fast path: F1..F24 */
-    if (code[0] == 'F' && code[1] >= '1' && code[1] <= '9') {
-        int n = 0;
-        if (code[2] == '\0') {
-            n = code[1] - '0';
-        } else if (code[2] >= '0' && code[2] <= '9' && code[3] == '\0') {
-            n = (code[1] - '0') * 10 + (code[2] - '0');
-        }
-        if (n >= 1 && n <= 24) {
-            static const uint16_t k_fkeys[24] = {
-                59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88,
-                183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194,
-            };
-            return k_fkeys[n - 1];
-        }
-    }
-
-    static const struct {
-        const char *name;
-        uint16_t keycode;
-    } k_table[] = {
-        {"Escape",            1},
-        {"Minus",             12},
-        {"Equal",             13},
-        {"Backspace",         14},
-        {"Tab",               15},
-        {"BracketLeft",       26},
-        {"BracketRight",      27},
-        {"Enter",             28},
-        {"ControlLeft",       29},
-        {"Semicolon",         39},
-        {"Quote",             40},
-        {"Backquote",         41},
-        {"ShiftLeft",         42},
-        {"Backslash",         43},
-        {"IntlHash",          43},
-        {"Comma",             51},
-        {"Period",            52},
-        {"Slash",             53},
-        {"ShiftRight",        54},
-        {"NumpadMultiply",    55},
-        {"AltLeft",           56},
-        {"Space",             57},
-        {"CapsLock",          58},
-        {"NumLock",           69},
-        {"ScrollLock",        70},
-        {"NumpadSubtract",    74},
-        {"NumpadAdd",         78},
-        {"NumpadDecimal",     83},
-        {"IntlBackslash",     86},
-        {"IntlRo",            89},
-        {"NumpadEnter",       96},
-        {"ControlRight",      97},
-        {"NumpadDivide",      98},
-        {"PrintScreen",       99},
-        {"AltRight",          100},
-        {"Home",              102},
-        {"ArrowUp",           103},
-        {"PageUp",            104},
-        {"ArrowLeft",         105},
-        {"ArrowRight",        106},
-        {"End",               107},
-        {"ArrowDown",         108},
-        {"PageDown",          109},
-        {"Insert",            110},
-        {"Delete",            111},
-        {"AudioVolumeMute",   113},
-        {"AudioVolumeDown",   114},
-        {"AudioVolumeUp",     115},
-        {"NumpadEqual",       117},
-        {"Pause",             119},
-        {"NumpadComma",       121},
-        {"IntlYen",           124},
-        {"MetaLeft",          125},
-        {"MetaRight",         126},
-        {"ContextMenu",       127},
-        {"MediaTrackNext",    163},
-        {"MediaPlayPause",    164},
-        {"MediaTrackPrevious",165},
-        {"MediaStop",         166},
-    };
-
-    for (size_t i = 0; i < sizeof(k_table) / sizeof(k_table[0]); ++i) {
-        if (strcmp(code, k_table[i].name) == 0) {
-            return k_table[i].keycode;
-        }
-    }
-    return 0;
-}
-
-static bool is_modifier_keycode(uint32_t keycode) {
-    return keycode == TR_KEY_LEFTSHIFT || keycode == TR_KEY_RIGHTSHIFT ||
-           keycode == TR_KEY_LEFTCTRL  || keycode == TR_KEY_RIGHTCTRL  ||
-           keycode == TR_KEY_LEFTALT   || keycode == TR_KEY_RIGHTALT   ||
-           keycode == TR_KEY_LEFTMETA  || keycode == TR_KEY_RIGHTMETA;
-}
-
-static uint32_t compute_mods_depressed(const struct tr_input *in, uint8_t hint_mods,
-                                       uint32_t event_keycode, bool down) {
-    uint32_t m = 0;
-    if (key_bitset_get(in->pressed_keys, TR_KEY_LEFTSHIFT) ||
-        key_bitset_get(in->pressed_keys, TR_KEY_RIGHTSHIFT)) {
-        m |= TR_XKB_MOD_SHIFT;
-    }
-    if (key_bitset_get(in->pressed_keys, TR_KEY_LEFTCTRL) ||
-        key_bitset_get(in->pressed_keys, TR_KEY_RIGHTCTRL)) {
-        m |= TR_XKB_MOD_CTRL;
-    }
-    if (key_bitset_get(in->pressed_keys, TR_KEY_LEFTALT) ||
-        key_bitset_get(in->pressed_keys, TR_KEY_RIGHTALT)) {
-        m |= TR_XKB_MOD_MOD1;
-    }
-    if (key_bitset_get(in->pressed_keys, TR_KEY_LEFTMETA) ||
-        key_bitset_get(in->pressed_keys, TR_KEY_RIGHTMETA)) {
-        m |= TR_XKB_MOD_MOD4;
-    }
-
-    /* Merge browser modifier hints for non-modifier key events */
-    if (!is_modifier_keycode(event_keycode) || down) {
-        if (hint_mods & TR_MOD_SHIFT) m |= TR_XKB_MOD_SHIFT;
-        if (hint_mods & TR_MOD_CTRL)  m |= TR_XKB_MOD_CTRL;
-        if (hint_mods & TR_MOD_ALT)   m |= TR_XKB_MOD_MOD1;
-        if (hint_mods & TR_MOD_META)  m |= TR_XKB_MOD_MOD4;
-    }
-    return m;
-}
-
 static int upload_xkb_keymap(struct zwp_virtual_keyboard_v1 *vkbd) {
     const size_t size = sizeof(k_us_evdev_keymap); /* includes trailing NUL */
     int fd = memfd_create("tailremote-xkb-keymap", MFD_CLOEXEC);
@@ -570,14 +355,14 @@ static const struct wl_output_listener k_output_listener = {
     .description = output_handle_description,
 };
 
-static void release_held_buttons_locked(struct tr_input *in) {
+static void release_held_buttons_locked(struct tr_input_hypr *in) {
     if (!in || !in->vptr || in->held_buttons == 0) {
         return;
     }
     const uint32_t ts = now_ms();
     for (uint32_t idx = 0; idx <= 4u; ++idx) {
         if (in->held_buttons & (1u << idx)) {
-            const uint32_t code = dom_button_to_evdev(idx);
+            const uint32_t code = tr_keys_button_to_evdev(idx);
             if (code != 0) {
                 zwlr_virtual_pointer_v1_button(
                     in->vptr, ts, code, WL_POINTER_BUTTON_STATE_RELEASED);
@@ -588,7 +373,7 @@ static void release_held_buttons_locked(struct tr_input *in) {
     zwlr_virtual_pointer_v1_frame(in->vptr);
 }
 
-static tr_input_output_t *find_target_output_locked(struct tr_input *in) {
+static tr_input_output_t *find_target_output_locked(struct tr_input_hypr *in) {
     if (!in || !in->target_output_name[0]) {
         return NULL;
     }
@@ -602,7 +387,7 @@ static tr_input_output_t *find_target_output_locked(struct tr_input *in) {
     return NULL;
 }
 
-static void rebind_virtual_pointer_locked(struct tr_input *in) {
+static void rebind_virtual_pointer_locked(struct tr_input_hypr *in) {
     if (!in || !in->vptr_mgr) {
         return;
     }
@@ -644,7 +429,7 @@ static void rebind_virtual_pointer_locked(struct tr_input *in) {
     }
 }
 
-static void sync_wayland_events_locked(struct tr_input *in, bool force_roundtrip) {
+static void sync_wayland_events_locked(struct tr_input_hypr *in, bool force_roundtrip) {
     if (!in || !in->display) {
         return;
     }
@@ -689,7 +474,7 @@ static void sync_wayland_events_locked(struct tr_input *in, bool force_roundtrip
 static void registry_handle_global(void *data, struct wl_registry *registry,
                                    uint32_t name, const char *interface,
                                    uint32_t version) {
-    struct tr_input *in = (struct tr_input *)data;
+    struct tr_input_hypr *in = (struct tr_input_hypr *)data;
 
     if (strcmp(interface, wl_seat_interface.name) == 0 && !in->seat) {
         uint32_t v = version < 9u ? version : 9u;
@@ -740,7 +525,7 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
 static void registry_handle_global_remove(void *data, struct wl_registry *registry,
                                           uint32_t name) {
     (void)registry;
-    struct tr_input *in = (struct tr_input *)data;
+    struct tr_input_hypr *in = (struct tr_input_hypr *)data;
     if (!in) {
         return;
     }
@@ -769,8 +554,8 @@ static const struct wl_registry_listener k_registry_listener = {
     .global_remove = registry_handle_global_remove,
 };
 
-tr_input_t *tr_input_create_for_display(const char *display_id) {
-    struct tr_input *in = (struct tr_input *)calloc(1, sizeof(*in));
+struct tr_input_hypr *hypr_input_create_for_display(const char *display_id) {
+    struct tr_input_hypr *in = (struct tr_input_hypr *)calloc(1, sizeof(*in));
     if (!in) {
         return NULL;
     }
@@ -820,11 +605,11 @@ tr_input_t *tr_input_create_for_display(const char *display_id) {
     return in;
 }
 
-tr_input_t *tr_input_create(void) {
-    return tr_input_create_for_display(NULL);
+struct tr_input_hypr *hypr_input_create(void) {
+    return hypr_input_create_for_display(NULL);
 }
 
-void tr_input_set_output(tr_input_t *in, const char *display_id) {
+void hypr_input_set_output(struct tr_input_hypr *in, const char *display_id) {
     if (!in) {
         return;
     }
@@ -843,12 +628,14 @@ void tr_input_set_output(tr_input_t *in, const char *display_id) {
     pthread_mutex_unlock(&in->lock);
 }
 
-void tr_input_destroy(tr_input_t *in) {
+void hypr_input_release_all(struct tr_input_hypr *in);
+
+void hypr_input_destroy(struct tr_input_hypr *in) {
     if (!in) {
         return;
     }
 
-    tr_input_release_all(in);
+    hypr_input_release_all(in);
 
     pthread_mutex_lock(&in->lock);
     if (in->idle_inhibitor) {
@@ -910,7 +697,7 @@ void tr_input_destroy(tr_input_t *in) {
     free(in);
 }
 
-void tr_input_mouse_move(tr_input_t *in, double norm_x, double norm_y) {
+void hypr_input_mouse_move(struct tr_input_hypr *in, double norm_x, double norm_y) {
     if (!in) {
         return;
     }
@@ -935,12 +722,12 @@ void tr_input_mouse_move(tr_input_t *in, double norm_x, double norm_y) {
     pthread_mutex_unlock(&in->lock);
 }
 
-void tr_input_mouse_button(tr_input_t *in, uint32_t button_index, bool down) {
+void hypr_input_mouse_button(struct tr_input_hypr *in, uint32_t button_index, bool down) {
     if (!in || button_index > 4u) {
         return;
     }
 
-    const uint32_t code = dom_button_to_evdev(button_index);
+    const uint32_t code = tr_keys_button_to_evdev(button_index);
     if (code == 0) {
         return;
     }
@@ -965,7 +752,7 @@ void tr_input_mouse_button(tr_input_t *in, uint32_t button_index, bool down) {
     pthread_mutex_unlock(&in->lock);
 }
 
-void tr_input_mouse_wheel(tr_input_t *in, double dx, double dy) {
+void hypr_input_mouse_wheel(struct tr_input_hypr *in, double dx, double dy) {
     if (!in) {
         return;
     }
@@ -1002,12 +789,12 @@ void tr_input_mouse_wheel(tr_input_t *in, double dx, double dy) {
     pthread_mutex_unlock(&in->lock);
 }
 
-void tr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods) {
+void hypr_input_key(struct tr_input_hypr *in, const char *dom_code, bool down, uint8_t mods) {
     if (!in || !dom_code) {
         return;
     }
 
-    const uint32_t keycode = dom_code_to_evdev(dom_code);
+    const uint32_t keycode = tr_keys_dom_code_to_evdev(dom_code);
     if (keycode == 0) {
         return;
     }
@@ -1015,7 +802,7 @@ void tr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods)
     pthread_mutex_lock(&in->lock);
     if (in->vkbd && in->display) {
         const uint32_t ts = now_ms();
-        key_bitset_set(in->pressed_keys, keycode, down);
+        tr_keys_bitset_set(in->pressed_keys, keycode, down);
 
         if (down && keycode == TR_KEY_CAPSLOCK) {
             in->mods_locked ^= TR_XKB_MOD_LOCK;
@@ -1023,8 +810,8 @@ void tr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods)
             in->mods_locked ^= TR_XKB_MOD_MOD2;
         }
 
-        const uint32_t new_depressed = compute_mods_depressed(in, mods, keycode, down);
-        const bool is_mod = is_modifier_keycode(keycode);
+        const uint32_t new_depressed = tr_keys_compute_mods(in->pressed_keys, mods, keycode, down);
+        const bool is_mod = tr_keys_is_modifier(keycode);
 
         if (!is_mod && new_depressed != in->mods_depressed) {
             in->mods_depressed = new_depressed;
@@ -1049,7 +836,7 @@ void tr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods)
     pthread_mutex_unlock(&in->lock);
 }
 
-void tr_input_release_all(tr_input_t *in) {
+void hypr_input_release_all(struct tr_input_hypr *in) {
     if (!in) {
         return;
     }
@@ -1062,7 +849,7 @@ void tr_input_release_all(tr_input_t *in) {
         if (in->vptr && in->held_buttons != 0) {
             for (uint32_t idx = 0; idx <= 4u; ++idx) {
                 if (in->held_buttons & (1u << idx)) {
-                    const uint32_t code = dom_button_to_evdev(idx);
+                    const uint32_t code = tr_keys_button_to_evdev(idx);
                     if (code != 0) {
                         zwlr_virtual_pointer_v1_button(
                             in->vptr, ts, code, WL_POINTER_BUTTON_STATE_RELEASED);
@@ -1076,10 +863,10 @@ void tr_input_release_all(tr_input_t *in) {
 
         if (in->vkbd) {
             for (uint32_t keycode = 0; keycode < 256u; ++keycode) {
-                if (key_bitset_get(in->pressed_keys, keycode)) {
+                if (tr_keys_bitset_get(in->pressed_keys, keycode)) {
                     zwp_virtual_keyboard_v1_key(
                         in->vkbd, ts, keycode, WL_KEYBOARD_KEY_STATE_RELEASED);
-                    key_bitset_set(in->pressed_keys, keycode, false);
+                    tr_keys_bitset_set(in->pressed_keys, keycode, false);
                     need_flush = true;
                 }
             }
@@ -1098,7 +885,7 @@ void tr_input_release_all(tr_input_t *in) {
     pthread_mutex_unlock(&in->lock);
 }
 
-void tr_input_set_idle_inhibit(tr_input_t *in, bool active) {
+void hypr_input_set_idle_inhibit(struct tr_input_hypr *in, bool active) {
     if (!in) {
         return;
     }
@@ -1126,3 +913,16 @@ void tr_input_set_idle_inhibit(tr_input_t *in, bool active) {
     }
     pthread_mutex_unlock(&in->lock);
 }
+
+const tr_input_backend_t tr_input_backend_hypr = {
+    .name = "hypr",
+    .create = (void *(*)(const char *))hypr_input_create_for_display,
+    .set_output = (void (*)(void *, const char *))hypr_input_set_output,
+    .destroy = (void (*)(void *))hypr_input_destroy,
+    .mouse_move = (void (*)(void *, double, double))hypr_input_mouse_move,
+    .mouse_button = (void (*)(void *, uint32_t, bool))hypr_input_mouse_button,
+    .mouse_wheel = (void (*)(void *, double, double))hypr_input_mouse_wheel,
+    .key = (void (*)(void *, const char *, bool, uint8_t))hypr_input_key,
+    .release_all = (void (*)(void *))hypr_input_release_all,
+    .set_idle_inhibit = (void (*)(void *, bool))hypr_input_set_idle_inhibit,
+};
