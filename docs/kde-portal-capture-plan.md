@@ -1,7 +1,6 @@
 # KDE Plasma capture backend plan
 
-Status: Phase 0+1+3 implemented and verified on Kubuntu 26.04 (2026-12-14);
-Phase 2 (DMA-BUF) pending/deferred.
+Status: Phase 0+1+2+3 implemented and verified on Kubuntu 26.04 (2026-12-14).
 Target: Kubuntu 26.04, KDE Plasma 6.6 Wayland, xdg-desktop-portal 1.21, PipeWire 1.6.
 
 ## Verified on the target system
@@ -69,9 +68,34 @@ Consequence: capture must be rewritten as a ScreenCast-portal + PipeWire backend
   streams DP-5 (restore token) and both endpoints report
   `actualDisplay=DP-5`. Pacstall lifecycle also verified: `-R` remove then
   `-I` reinstall of `2.0.0+kde4-pacstall1` clean (`dpkg -V` clean).
-- Not yet done: DMA-BUF negotiation (Phase 2, MemFd-only is sufficient for
-  NVENC which rejects dmabuf here), virtual displays (host-model change),
-  DPMS wake.
+- **Selectable encoder + portal DMA-BUF verified (2026-12-14, tag
+  `v2.0.0+kde5`)**: `$TAILREMOTE_ENCODER=nvenc|vaapi` override in
+  `tr_encoder_create`/`tr_encoder_probe` (mirrors `TAILREMOTE_CAPTURE`/
+  `TAILREMOTE_INPUT`; invalid values warn once and are ignored;
+  `tailremote status` prints an `Enc override:` line when set; falls back
+  to the NVENC→VA-API cascade when the preferred backend is unprobeable).
+  Portal capture negotiates DMA-BUF only when DMA-BUF is wanted *and* the
+  preferred encoder is VA-API: `EnumFormat` offers LINEAR + Intel
+  X/Y_TILED modifiers (single-plane; no CCS), `ParamBuffers` requests
+  MemFd|DmaBuf with a deeper pool, process callback dup's the fd, holds the
+  `pw_buffer` in its slot until encode finishes (settle cache included),
+  stable `dmabuf_id` from a process-wide counter (VA-API cache key).
+  Slot release collects buffers under `frame_mu` and queues them after
+  unlock with the PipeWire loop lock (avoids inverting the
+  loop→`frame_mu` order). `tr_capture_disable_dmabuf` is now functional in
+  the portal backend: it permanently clears the want flag and restarts the
+  stream MemFd-only on the capture thread; host also pre-disables DMA-BUF
+  at both capture-create sites unless VA-API is preferred, and the
+  existing encode-failure downgrade remains as a backstop. Verified:
+  VA-API harness 230/230 DMA-BUF frames encoded, 0 errors; NVENC harness
+  rejects 1 DMA-BUF frame → MemFd restart → 285 clean frames; MemFd-only
+  with both encoders clean; browser E2E (`TAILREMOTE_ENCODER=vaapi`) shows
+  `encoder=vaapi_h264, capture=dmabuf`, video playing 1920x1080; default
+  NVENC session shows `encoder=nvenc_h264, capture=shm` (no DMA-BUF
+  offered). Why gated: this hybrid host renders on the Intel iGPU (KWin
+  allocates the dmabufs there), so NVENC on the discrete GPU cannot import
+  them cross-device, while iGPU VA-API can.
+- Not yet done: virtual displays (host-model change), DPMS wake.
 
 ## Architecture
 
@@ -196,9 +220,9 @@ Mirror `tr_capture_hypr.c` state machine:
   - `showCursor` true/false behaves correctly before start; runtime toggle restarts stream silently. ✅
   - `ctest` still passes; `-Wall -Wextra -Werror` clean. ✅
 
-### Phase 2: DMA-BUF + fallback
+### Phase 2: DMA-BUF + fallback ✅
 - Negotiate DMA-BUF formats/modifiers; verify zero-copy path with VA-API (Intel/AMD) and fallback to MemFd on NVIDIA/NVENC (which rejects dmabuf today).
-- Acceptance: frame delivery works on both paths; toggling dmabuf off renegotiates without session restart; no leaked fds.
+- Acceptance: frame delivery works on both paths; toggling dmabuf off renegotiates without session restart; no leaked fds. ✅ verified kde5 (see Implementation status): VA-API zero-copy encode, NVENC MemFd-only (pre-disabled + encode-failure downgrade restart), cursor-toggle restart re-negotiates both modes, clean stops.
 
 ### Phase 3: KDE parity
 - RemoteDesktop/libei input backend; virtual display investigation (host model change); ScreenSaver wake/DPMS; docs/README KDE caveats; package recipe build validation.
