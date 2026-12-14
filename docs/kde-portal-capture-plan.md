@@ -1,0 +1,154 @@
+# KDE Plasma capture backend plan
+
+Status: plan only (no code written yet).
+Target: Kubuntu 26.04, KDE Plasma 6.6 Wayland, xdg-desktop-portal 1.21, PipeWire 1.6.
+
+## Verified on the target system
+
+- `org.freedesktop.portal.ScreenCast` version 5, `AvailableSourceTypes = 7` (MONITOR | WINDOW | VIRTUAL), `AvailableCursorModes = 7` (HIDDEN | EMBEDDED | METADATA).
+- PipeWire client library and daemon present (`libpipewire-0.3` 1.6.2).
+- Wayland globals on KWin 6.6: `wl_output` v4, `zxdg_output_manager_v1` v3 (names, logical positions), `zwp_idle_inhibit_manager_v1`, `zwlr_layer_shell_v1`, `ext_data_control_manager_v1`.
+- **Missing** on KWin: `zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_manager_v1`, `zwp_virtual_keyboard_manager_v1`. Current capture/input protocols do not exist on KDE.
+- `org.freedesktop.portal.RemoteDesktop` v2 with `ConnectToEIS` and `AvailableDeviceTypes = 7` (keyboard/pointer/touch); libei 1.5 installed.
+- `org.freedesktop.portal.Inhibit` v3 and `org.freedesktop.ScreenSaver.Inhibit/UnInhibit` available.
+- `wl-clipboard` 2.2.1 works on this KDE session (`wl-paste --list-types` succeeds), so clipboard is not a capture blocker.
+
+Consequence: capture must be rewritten as a ScreenCast-portal + PipeWire backend; input needs a separate RemoteDesktop/libei backend.
+
+## Architecture
+
+Keep `linux/include/tr_capture.h` as the contract so `tr_host.c`, `tr_panel_wayland.c` and `main.c` stay unchanged where possible.
+
+```
+src/tr_capture.c          dispatcher: pick backend, forward all tr_capture_* calls
+src/tr_capture_hypr.c     existing implementation, renamed/moved behind the dispatcher
+src/tr_capture_portal.c   new KDE backend (portal DBus + PipeWire stream)
+```
+
+Backend selection (runtime, not compile-time), first match wins:
+
+1. `TAILREMOTE_CAPTURE=hypr|portal` explicit override.
+2. `HYPRLAND_INSTANCE_SIGNATURE` set (or `hyprctl` reachable) -> `hypr`.
+3. `XDG_CURRENT_DESKTOP` contains `KDE` or `org.freedesktop.portal.ScreenCast` is owned and PipeWire is built in -> `portal`.
+4. Otherwise `hypr` (legacy default).
+
+Portal backend is compiled only when both PipeWire and a DBus client library are found; otherwise the dispatcher falls back to `hypr` with a clear diagnostic.
+
+CMake:
+- `pkg_check_modules(LIBSYSTEMD QUIET IMPORTED_TARGET libsystemd)` (preferred, `sd-bus`; already a runtime dependency via systemd user service) or `libdbus-1` if sd-bus is undesirable.
+- Compile `tr_capture_portal.c` and define `TAILREMOTE_HAS_PORTAL=1` only when `PIPEWIRE_FOUND AND LIBSYSTEMD_FOUND`.
+- Keep wayland-client link (needed for display enumeration and existing code).
+- Add portal source to `TR_LINUX_SOURCES` conditionally.
+
+## Component design (`tr_capture_portal.c`)
+
+### 1. Display enumeration
+
+`tr_capture_list_displays()` must stop calling `hyprctl` on KDE. Use a short-lived Wayland connection (`wl_display_connect`) + `wl_registry`:
+- `wl_output` v4 for mode (`width x height @ refresh`), scale, geometry.
+- `zxdg_output_manager_v1` for output name (`DP-1`, `eDP-1`, ...) and logical position (`logical_x/y`).
+- Fill `tr_display_t`: `id` = `name`, `name` = description/model, `x/y` = logical position, `width/height` = physical mode, `refresh_hz`, `scale`, `headless=false`, `primary` = best effort (first output at 0,0 or first output; KScreen primary is not exposed by xdg-output; optional `kscreen-doctor` subprocess if accurate primary is required).
+- Resolve the compositor socket when running as a systemd user service: use `WAYLAND_DISPLAY`, else first `/run/user/<uid>/wayland-*`; ensure `XDG_RUNTIME_DIR` is set. Same for `DBUS_SESSION_BUS_ADDRESS` (else `unix:path=/run/user/<uid>/bus`).
+- `tr_capture_ensure_headless()` / `tr_capture_remove_headless()`: portal has no independent virtual-output API.
+  - Phase 1: return `-1` with a logged message ("Virtual displays are not supported by the KDE portal backend yet"). Host `/api/displays` POST surfaces a 500; status/list endpoints still work with physical monitors.
+  - Phase 2 (deferred): KWin exposes `VIRTUAL` source type, but the virtual output exists only for the lifetime of a ScreenCast session, cannot be targeted by a second session, and its resolution is not selectable through the portal. Supporting it needs host-model changes (one long-lived virtual-source session re-used/fan-out by capture sessions), not just a backend swap. Note this limitation explicitly in the KDE UI/docs.
+
+### 2. Portal session handshake (DBus)
+
+Use async `Request` responses; always subscribe to `org.freedesktop.portal.Request.Response` before issuing the method call, and use unique `handle_token` values (`tailremote_<pid>_<seq>`) to build the expected request path (`/org/freedesktop/portal/desktop/request/<sender>/<token>`).
+
+Per capture session:
+
+1. `CreateSession({"handle_token", "session_handle_token"})` -> `session_handle`.
+2. `SelectSources(session_handle, {types=MONITOR(1), multiple=false, cursor_mode=HIDDEN(1)|EMBEDDED(2), persist_mode=2, restore_token?})` -> `restore_token` saved to `${XDG_STATE_HOME:-~/.local/state}/tailremote/portal-restore-token` (0600).
+3. `Start(session_handle, parent_window="", {"handle_token"})` -> `streams a(u)`: take node id and properties (`size`, `position`, `id`, `mapping_id`).
+4. `OpenPipeWireRemote(session_handle)` -> PipeWire fd, passed to `pw_context_connect_fd()`.
+5. `org.freedesktop.portal.Session.Close` on destroy; `twoway=false` for calls that return immediately.
+
+Notes:
+- `display_id` is only a hint: the portal picker lets the user choose the monitor/window. The stream's actual size drives encoder reconfiguration already handled in `on_capture_frame()`. Log actual stream props; do not fail because the user picked a different output.
+- First capture shows the KDE portal dialog (from the host user service, on the host desktop). With `persist_mode=2` + stored restore token subsequent sessions should start silently. If a call with the token fails/cancels, retry once without the token to re-prompt.
+- Handshake happens synchronously in `tr_capture_start()` (on the capture/HTTP worker thread). Waiting for the user to click "Share" blocks that request, matching the existing offer flow; log clear diagnostics and treat `Response` with `response != 0` (cancelled/denied) as start failure.
+- A cancelled/revoked portal session can arrive asynchronously later (`Request.Response` or stream state); stop the stream, log, and let the next capture recreate the session.
+
+### 3. PipeWire stream
+
+- Once per process: `pw_init()`; `pw_context_new()`/`pw_properties_new` per capture (or one shared thread loop with per-stream context; keep it simple: one `pw_thread_loop` per capture like the existing per-capture thread).
+- `pw_stream_new()` with `media.type=Video`, `media.category=Capture`, `media.role=Screen`, `client.name=tailremote`.
+- `pw_stream_connect()` with input direction and params:
+  - `SPA_PARAM_EnumFormat`: `SPA_FORMAT_VIDEO_format` = `BGRx`, `BGRA`, `RGBx`, `RGBA` mapped to DRM `XRGB8888`, `ARGB8888`, `XBGR8888`, `ABGR8888` (all four already supported by both encoders); include modifiers if requesting DMA-BUF.
+  - `SPA_PARAM_Buffers`: `dataType = MemFd | DmaBuf` (or `MemFd` only when `tr_capture_disable_dmabuf()` was called or memfd fallback is active).
+- `param_changed` callbacks:
+  - `SPA_PARAM_Format`: read `spa_video_info_raw` (size, stride, format, fps, modifier). Update frame geometry; resolve DRM format from SPA format.
+  - `SPA_PARAM_Buffers`/caps: inspect supported data types & modifiers (`SPA_META_VideoCaps` if advertised) and call `pw_stream_update_params()` with the chosen `Buffers` param. On KDE/NVIDIA where `tr_encoder_encode()` rejects DMA-BUF, `tr_host` calls `tr_capture_disable_dmabuf()`; the portal backend sets the flag and renegotiates the stream to MemFd (pause/update params/resume or update params and wait for new format/buffers; keep an already-received SHM frame path as fallback).
+- `process` callback (runs on PipeWire thread):
+  - `pw_stream_dequeue_buffer()`, validate `datas[0].chunk` and buffer type.
+  - DMA-BUF: `dup(datas[0].fd)` (keeps the dma-buf alive after queueing the pw_buffer back), record offset/stride/size, `is_dmabuf=true`, `drm_modifier`, `dmabuf_id` from a counter.
+  - SHM (MemFd): copy pixels into a preallocated slot of matching stride/size, `is_dmabuf=false`.
+  - `pts_us`: `pw_buffer->time` converted ns->us when non-zero, else `mono_us()`.
+  - Push into a single-slot/ring queue consumed by an encode worker thread (same model as `tr_capture_hypr.c`), then `pw_stream_queue_buffer()` back to PipeWire. Never call `on_frame` from the PipeWire callback.
+- Pacing: portal streams have no fps setting. Apply target-fps throttling in the capture layer (drop frames arriving faster than `1/target_fps`, never queue more than one pending frame) while letting changed-content frames through when static.
+- `tr_capture_request_settle()`: synthesize the existing 6-step refinement by re-emitting the last queued frame at `k_settle_intervals_ms` intervals with `is_settle=true` (cache last SHM copy or dup'd dmabuf fd).
+- Format details: SPA `BGRx` is memory order B,G,R,x => DRM `XRGB8888` on little-endian; `BGRA` => `ARGB8888`; `RGBx` => `XBGR8888`; `RGBA` => `ABGR8888`. Verify mapping with the VA-API/NVENC encoder path on real frames; no y-invert is expected from KWin streams.
+- Idle inhibit: while streaming/active, inhibit screen blanking. Either `org.freedesktop.portal.Inhibit.Inhibit(session, "screen", ...)` or `org.freedesktop.ScreenSaver.Inhibit("tailremote", "Screen capture in progress")` / `UnInhibit` on stop (simple with the same sd-bus connection; do not create a dummy Wayland surface). The existing `tr_input_set_idle_inhibit` path via `zwp_idle_inhibit_manager_v1` is advertised by KWin, so keep that as-is.
+
+### 4. Cursor
+
+- Choose `cursor_mode` at `SelectSources`: `EMBEDDED` when `tr_capture_set_show_cursor(cap, true)` (called before start by host), `HIDDEN` for false. `METADATA` drawing is not needed initially.
+- Runtime `showCursor` toggles (`tr_capture_set_show_cursor` after start): portal cannot change mode on a live session. Tear down and recreate the portal session/stream with the new cursor mode, reusing the stored restore token so it should not re-prompt; do it on the capture thread (set an atomic `cursor_dirty` flag + wake eventfd like the Hyprland backend).
+- `on_cursor` callback is a no-op in host today, so metadata support can stay deferred.
+
+### 5. Lifecycle and threading
+
+Mirror `tr_capture_hypr.c` state machine:
+- `tr_capture_create`: allocate config/atomics, no blocking work.
+- `tr_capture_start`: create thread; thread performs DBus handshake + PipeWire connect, then loop on eventfd/poll. Return non-zero if handshake/connect fails.
+- `stop`: signal stop, close portal session + disconnect `pw_stream`, join thread, free buffers.
+- `destroy`: stop + free.
+- Cleanup on all error paths (unref stream/context, close portal fd, close session, free token/strings), `-Wall -Wextra -Werror` clean.
+
+## Host / API touch points
+
+- No changes needed in `tr_host.c` for basic capture: it already handles arbitrary frame sizes, DMA-BUF fallback via `tr_capture_disable_dmabuf()`, settle requests, cursor toggle, and capture recreation on display switch.
+- `main.c` diagnostics: add portal availability and active backend to `tailremote status`; detect KDE env and report portal info instead of Hyprland only.
+- Display switching via `/api/session/.../display` recreates the capture, which on KDE means a portal picker prompt unless the restore token maps to the same selection. Document that KDE monitor selection is user-driven; consider hiding/relabelling the display list for the portal backend later.
+- Capture failure message currently says "Wayland capture failed to start"; fine, maybe mention portal/consent in logs.
+- `tr_panel_wayland.c` uses `tr_capture_list_displays` (works via new enumeration) and layer-shell (verified present on KWin).
+
+## Adjacent KDE gaps (not part of capture backend, needed for parity)
+
+1. **Input injection (main blocker for remote control):** `tr_input_wayland.c` binds `zwlr_virtual_pointer_manager_v1` and `zwp_virtual_keyboard_manager_v1`, neither advertised by KWin. Implement a RemoteDesktop-portal backend (`CreateSession` + `SelectDevices(KEYBOARD|POINTER)` + `Start` + `ConnectToEIS`) using libei, mapping the existing `tr_input_*` calls to EIS devices. Falls back to current protocol when globals exist (Hyprland).
+2. **Virtual displays:** see section 1; reject cleanly in Phase 1, design host-level change before implementing.
+3. **Idle detection / DPMS:** `tr_capture_hypr.c` uses `hyprctl dispatch dpms on`; portal backend has no wake equivalent. `org.freedesktop.ScreenSaver.SimulateUserActivity` or `org.kde.KWin` DPMS DBus can be added later if wake behavior is required.
+4. **Clipboard/DnD:** `wl-clipboard` verified working on KWin 6.6 (`ext_data_control_manager_v1` present); DnD/drop-target still rely on `hyprctl` and are feature-degraded on KDE.
+
+## Implementation order and acceptance checks
+
+### Phase 0: backend split (no behavior change)
+- Add dispatcher `tr_capture.c`, rename existing file to `tr_capture_hypr.c`, add CMake option/defines.
+- Acceptance: builds clean on Kubuntu with Hyprland backend still compiled; Hyprland code path unchanged by inspection; `tailremote status` works.
+
+### Phase 1: portal + SHM streaming (view-only)
+- Wayland xdg-output display enumeration; DBus portal handshake with restore token; PipeWire stream requesting MemFd only; embedded/hidden cursor; encode worker; settle; idle inhibit; clean error messages.
+- Acceptance on Kubuntu 26.04 KDE:
+  - `tailremote status` lists real monitors with names/resolution/position/scale.
+  - First viewer connection triggers KDE "Share screen" dialog; after selection, viewer shows live desktop.
+  - Second session reuses restore token (no dialog) while token valid; cancel dialog yields clear failure and host stays healthy.
+  - Static screen does not spin CPU; target fps respected; stop/disconnect releases portal session and PipeWire fd (`dbus-monitor`/`pw-cli`/`journalctl` clean).
+  - `showCursor` true/false behaves correctly before start; runtime toggle restarts stream silently.
+  - `ctest` still passes; `-Wall -Wextra -Werror` clean.
+
+### Phase 2: DMA-BUF + fallback
+- Negotiate DMA-BUF formats/modifiers; verify zero-copy path with VA-API (Intel/AMD) and fallback to MemFd on NVIDIA/NVENC (which rejects dmabuf today).
+- Acceptance: frame delivery works on both paths; toggling dmabuf off renegotiates without session restart; no leaked fds.
+
+### Phase 3: KDE parity
+- RemoteDesktop/libei input backend; virtual display investigation (host model change); ScreenSaver wake/DPMS; docs/README KDE caveats; package recipe build validation.
+
+## Risks
+
+- Portal dialog blocking offer negotiation: expected on first run; needs documentation and clear failure if cancelled. Restore token persistence must be configurable/removable.
+- KWin virtual output semantics do not match host's pre-create + target-by-id virtual display model; Phase 1 must return an explicit unsupported error instead of silently failing.
+- DMA-BUF negotiation/format modifier handling is the most error-prone part; ship MemFd-only first and add DMA-BUF behind the existing fallback.
+- Running under `systemd --user` requires `WAYLAND_DISPLAY`/`DBUS_SESSION_BUS_ADDRESS`; add fallback resolution from `/run/user/<uid>`.
+- `tr_capture_list_displays` is called on hot paths (status polling); opening a Wayland connection per call is costly -- cache with a short TTL or keep a dedicated enumeration connection.

@@ -55,6 +55,15 @@ typedef void (*tr_cursor_cb)(const tr_cursor_t *cursor, void *userdata);
 
 typedef struct tr_capture tr_capture_t;
 
+/* Active capture backend ("hypr" or "portal"). Diagnostics only. */
+const char *tr_capture_backend_name(void);
+
+#ifdef TAILREMOTE_HAS_PORTAL
+/* 1 when a ScreenCast-capable xdg-desktop-portal is reachable on the user
+ * bus and a Wayland session is present. Diagnostics + auto-selection. */
+int tr_capture_portal_available(void);
+#endif
+
 /* Enumerate Hyprland / Wayland outputs. Returns count written (<= max_out), or < 0 on error. */
 int tr_capture_list_displays(tr_display_t *out, int max_out);
 

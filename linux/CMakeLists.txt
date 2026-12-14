@@ -51,6 +51,11 @@ tr_add_wayland_protocol("${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-layer-shell-u
 tr_add_wayland_protocol("${CMAKE_CURRENT_SOURCE_DIR}/protocols/virtual-keyboard-unstable-v1.xml" "virtual-keyboard-unstable-v1")
 tr_add_wayland_protocol("${WAYLAND_PROTOCOLS_DIR}/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml" "idle-inhibit-unstable-v1")
 tr_add_wayland_protocol("${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml" "xdg-shell")
+set(TR_XDG_OUTPUT_XML "${WAYLAND_PROTOCOLS_DIR}/stable/xdg-output/xdg-output-unstable-v1.xml")
+if(NOT EXISTS "${TR_XDG_OUTPUT_XML}")
+  set(TR_XDG_OUTPUT_XML "${WAYLAND_PROTOCOLS_DIR}/unstable/xdg-output/xdg-output-unstable-v1.xml")
+endif()
+tr_add_wayland_protocol("${TR_XDG_OUTPUT_XML}" "xdg-output-unstable-v1")
 
 add_library(tailopus STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/../windows/host/TailOpus.c"
@@ -90,6 +95,7 @@ set(TR_LINUX_SOURCES
   src/tr_transfer.c
   src/tr_wol.c
   src/tr_host.c
+  src/tr_capture.c
   src/tr_capture_hypr.c
   src/tr_encoder_nvenc.c
   src/tr_encoder_vaapi.c
@@ -146,6 +152,12 @@ target_link_libraries(tailremote PRIVATE
 if(PIPEWIRE_FOUND)
   target_compile_definitions(tailremote PRIVATE TAILREMOTE_HAS_PIPEWIRE=1)
   target_link_libraries(tailremote PRIVATE PkgConfig::PIPEWIRE)
+endif()
+pkg_check_modules(LIBSYSTEMD QUIET IMPORTED_TARGET libsystemd)
+if(PIPEWIRE_FOUND AND LIBSYSTEMD_FOUND)
+  target_sources(tailremote PRIVATE src/tr_capture_portal.c)
+  target_compile_definitions(tailremote PRIVATE TAILREMOTE_HAS_PORTAL=1)
+  target_link_libraries(tailremote PRIVATE PkgConfig::LIBSYSTEMD)
 endif()
 
 include(CTest)

@@ -276,6 +276,13 @@ static void print_local_diagnostics(void) {
     bool has_wl_clip = has_executable_in_path("wl-copy") && has_executable_in_path("wl-paste");
     printf("Subsystems: pipewire=%s, wl-clipboard=%s\n",
            pw_state, has_wl_clip ? "ok" : "missing");
+#ifdef TAILREMOTE_HAS_PORTAL
+    printf("Capture:    backend=%s, screencast-portal=%s\n",
+           tr_capture_backend_name(),
+           tr_capture_portal_available() ? "ok" : "unavailable");
+#else
+    printf("Capture:    backend=%s\n", tr_capture_backend_name());
+#endif
     printf("Logs:       journalctl --user -u tailremote-host.service -n 50 --no-pager\n");
 }
 

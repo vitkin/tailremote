@@ -3,6 +3,7 @@
 #endif
 
 #include "tr_capture.h"
+#include "tr_capture_backend.h"
 #include "idle-inhibit-unstable-v1-client-protocol.h"
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
@@ -246,7 +247,7 @@ static const char *skip_json_value(const char *p) {
     return p;
 }
 
-int tr_capture_list_displays(tr_display_t *out, int max_out) {
+static int hypr_list_displays(tr_display_t *out, int max_out) {
     if (!out || max_out <= 0) {
         return -1;
     }
@@ -389,7 +390,7 @@ int tr_capture_list_displays(tr_display_t *out, int max_out) {
     return count;
 }
 
-int tr_capture_ensure_headless(int width, int height, int fps, float scale,
+static int hypr_ensure_headless(int width, int height, int fps, float scale,
                                char *out_name, size_t out_cap) {
     if (width <= 0)  width = 1920;
     if (height <= 0) height = 1080;
@@ -398,7 +399,7 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
 
     const char *mon_name = "TAILREMOTE";
     tr_display_t list[TR_MAX_OUTPUTS];
-    int n = tr_capture_list_displays(list, TR_MAX_OUTPUTS);
+    int n = hypr_list_displays(list, TR_MAX_OUTPUTS);
     bool exists = false;
     for (int i = 0; i < n; i++) {
         if (strcmp(list[i].id, mon_name) == 0) {
@@ -440,7 +441,7 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
 
     /* Wait up to 1s for Hyprland to publish the headless output with the requested mode */
     for (int attempt = 0; attempt < 20; attempt++) {
-        n = tr_capture_list_displays(list, TR_MAX_OUTPUTS);
+        n = hypr_list_displays(list, TR_MAX_OUTPUTS);
         for (int i = 0; i < n; i++) {
             float ds = list[i].scale - scale;
             if (strcmp(list[i].id, mon_name) == 0 &&
@@ -460,7 +461,7 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
     return -1;
 }
 
-int tr_capture_remove_headless(const char *name) {
+static int hypr_remove_headless(const char *name) {
     const char *target = (name && name[0]) ? name : "TAILREMOTE";
     char target_copy[64];
     snprintf(target_copy, sizeof(target_copy), "%s", target);
@@ -1261,7 +1262,7 @@ static struct wl_output *select_target_output(tr_capture_t *cap) {
         snprintf(want, sizeof(want), "%s", cap->display_id);
     } else {
         tr_display_t list[TR_MAX_OUTPUTS];
-        int n = tr_capture_list_displays(list, TR_MAX_OUTPUTS);
+        int n = hypr_list_displays(list, TR_MAX_OUTPUTS);
         for (int i = 0; i < n; i++) {
             if (list[i].primary) {
                 snprintf(want, sizeof(want), "%s", list[i].id);
@@ -1657,7 +1658,7 @@ static void wake_capture_thread(tr_capture_t *cap) {
     }
 }
 
-tr_capture_t *tr_capture_create(const char *display_id, int target_fps,
+static tr_capture_t *hypr_create(const char *display_id, int target_fps,
                                 tr_frame_cb on_frame, tr_cursor_cb on_cursor,
                                 void *userdata) {
     if (!on_frame) {
@@ -1743,7 +1744,7 @@ static void wake_hyprland_dpms(void) {
     (void)run_hyprctl(argv_legacy, NULL, NULL);
 }
 
-int tr_capture_start(tr_capture_t *cap) {
+static int hypr_start(tr_capture_t *cap) {
     if (!cap || cap->started) {
         return -1;
     }
@@ -1759,7 +1760,7 @@ int tr_capture_start(tr_capture_t *cap) {
     return 0;
 }
 
-void tr_capture_stop(tr_capture_t *cap) {
+static void hypr_stop(tr_capture_t *cap) {
     if (!cap || !cap->started) {
         return;
     }
@@ -1771,7 +1772,7 @@ void tr_capture_stop(tr_capture_t *cap) {
     tr_hypr_headless_cursor_hide_release(cap);
 }
 
-void tr_capture_set_show_cursor(tr_capture_t *cap, bool show) {
+static void hypr_set_show_cursor(tr_capture_t *cap, bool show) {
     if (!cap) {
         return;
     }
@@ -1783,7 +1784,7 @@ void tr_capture_set_show_cursor(tr_capture_t *cap, bool show) {
     }
 }
 
-void tr_capture_disable_dmabuf(tr_capture_t *cap) {
+static void hypr_disable_dmabuf(tr_capture_t *cap) {
     if (!cap) {
         return;
     }
@@ -1793,7 +1794,7 @@ void tr_capture_disable_dmabuf(tr_capture_t *cap) {
     }
 }
 
-void tr_capture_request_settle(tr_capture_t *cap) {
+static void hypr_request_settle(tr_capture_t *cap) {
     if (!cap) {
         return;
     }
@@ -1801,11 +1802,11 @@ void tr_capture_request_settle(tr_capture_t *cap) {
     wake_capture_thread(cap);
 }
 
-void tr_capture_destroy(tr_capture_t *cap) {
+static void hypr_destroy(tr_capture_t *cap) {
     if (!cap) {
         return;
     }
-    tr_capture_stop(cap);
+    hypr_stop(cap);
     tr_hypr_headless_cursor_hide_release(cap);
     if (cap->wake_fd >= 0) {
         close(cap->wake_fd);
@@ -1815,3 +1816,17 @@ void tr_capture_destroy(tr_capture_t *cap) {
     pthread_mutex_destroy(&cap->mb_mu);
     free(cap);
 }
+
+const tr_capture_backend_t tr_capture_backend_hypr = {
+    .name            = "hypr",
+    .list_displays   = hypr_list_displays,
+    .ensure_headless = hypr_ensure_headless,
+    .remove_headless = hypr_remove_headless,
+    .create          = hypr_create,
+    .start           = hypr_start,
+    .stop            = hypr_stop,
+    .set_show_cursor = hypr_set_show_cursor,
+    .disable_dmabuf  = hypr_disable_dmabuf,
+    .request_settle  = hypr_request_settle,
+    .destroy         = hypr_destroy,
+};
