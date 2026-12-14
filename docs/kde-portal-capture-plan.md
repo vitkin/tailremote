@@ -60,6 +60,15 @@ Consequence: capture must be rewritten as a ScreenCast-portal + PipeWire backend
   impl reads) or it fails with "no devices to remotely control". Pacstall
   `2.0.0+kde3-pacstall1` adds `libei-dev`/`libei1`; `tailremote status`
   reports `Input: backend=portal, remotedesktop-portal=ok`.
+- **Actual-display reporting verified (2026-12-14, tag `v2.0.0+kde4`)**:
+  capture backends expose `actual_display_id` (portal: stream identified by
+  position/size match; thread-safe under `frame_mu`). `/stats` adds
+  `requestedDisplay`/`actualDisplay`; `/api/status` sessions add
+  `displayId`/`actualDisplay`. Viewer corrects its toolbar label/title from
+  the overlay's 5s `/stats` poll. Verified live: session requesting eDP-1
+  streams DP-5 (restore token) and both endpoints report
+  `actualDisplay=DP-5`. Pacstall lifecycle also verified: `-R` remove then
+  `-I` reinstall of `2.0.0+kde4-pacstall1` clean (`dpkg -V` clean).
 - Not yet done: DMA-BUF negotiation (Phase 2, MemFd-only is sufficient for
   NVENC which rejects dmabuf here), virtual displays (host-model change),
   DPMS wake.
