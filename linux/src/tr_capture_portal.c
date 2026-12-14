@@ -16,14 +16,18 @@
  *      target_fps, emulates Hyprland's post-change settle replays and
  *      forwards frames to the encoder callback.
  *
- * The compositor owns output selection: the portal's source dialog is shown
- * to the user, so display_id only acts as a hint for stream identification.
+ * The compositor owns output selection: the portal has no "pick output X"
+ * option and a restore token silently restores whichever monitor it was
+ * minted for. Tokens are therefore cached per display; requesting a
+ * display with no cached token shows the dialog once, then that display
+ * reconnects silently. display_id identifies the stream afterwards.
  */
 
 #include "tr_capture.h"
 #include "tr_capture_backend.h"
 #include "xdg-output-unstable-v1-client-protocol.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -427,6 +431,7 @@ typedef struct {
 
     char              session_handle[512];
     char              restore_token[512];
+    bool              restore_token_sent;
     char              req_path[512];
 
     bool              resp_done;
@@ -703,11 +708,9 @@ static void restore_token_path(char *out, size_t cap) {
     out[0] = '\0';
 }
 
-static void load_restore_token(char *out, size_t cap) {
+static void load_token_file(const char *path, char *out, size_t cap) {
     out[0] = '\0';
-    char path[PATH_MAX];
-    restore_token_path(path, sizeof(path));
-    if (!path[0]) {
+    if (!path || !path[0]) {
         return;
     }
     FILE *f = fopen(path, "r");
@@ -740,13 +743,8 @@ static void mkdir_p(char *path) {
     (void)mkdir(path, 0700);
 }
 
-static void save_restore_token(const char *token) {
-    if (!token || !token[0]) {
-        return;
-    }
-    char path[PATH_MAX];
-    restore_token_path(path, sizeof(path));
-    if (!path[0]) {
+static void save_token_file(const char *path, const char *token) {
+    if (!path || !path[0] || !token || !token[0]) {
         return;
     }
     char dir[PATH_MAX];
@@ -768,6 +766,138 @@ static void save_restore_token(const char *token) {
     close(fd);
 }
 
+/* Restore tokens are opaque: one silently restores whichever monitor it
+ * was minted for, and SelectSources offers no way to say "output X".
+ * Tokens are therefore cached per display (portal-restore-token.<id>);
+ * the legacy single token is only reused when its sidecar
+ * (portal-restore-token.display) names the requested display. Asking for
+ * an uncached display falls through to the compositor dialog once, after
+ * which that display reconnects silently. */
+static void restore_token_display_path(char *out, size_t cap) {
+    char path[PATH_MAX];
+    restore_token_path(path, sizeof(path));
+    snprintf(out, cap, "%s.display", path);
+}
+
+static void per_display_token_path(const char *display_id, char *out, size_t cap) {
+    char   path[PATH_MAX];
+    char   safe[64];
+    size_t j = 0;
+    restore_token_path(path, sizeof(path));
+    for (size_t i = 0; display_id && display_id[i] && j < sizeof(safe) - 1; i++) {
+        char c = display_id[i];
+        safe[j++] = (isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-') ? c : '_';
+    }
+    safe[j] = '\0';
+    if (j == 0 || strcmp(safe, ".") == 0 || strcmp(safe, "..") == 0) {
+        snprintf(safe, sizeof(safe), "unknown");
+    }
+    snprintf(out, cap, "%s.%s", path, safe);
+}
+
+static void load_restore_token(char *out, size_t cap) {
+    char path[PATH_MAX];
+    restore_token_path(path, sizeof(path));
+    load_token_file(path, out, cap);
+}
+
+static void save_restore_token(const char *token) {
+    char path[PATH_MAX];
+    restore_token_path(path, sizeof(path));
+    save_token_file(path, token);
+}
+
+/* Record which display the legacy single-file token belongs to. */
+static void save_restore_token_display(const char *display_id) {
+    char path[PATH_MAX];
+    restore_token_display_path(path, sizeof(path));
+    save_token_file(path, display_id);
+}
+
+static void load_restore_token_display(char *out, size_t cap) {
+    char path[PATH_MAX];
+    restore_token_display_path(path, sizeof(path));
+    load_token_file(path, out, cap);
+}
+
+static void save_per_display_restore_token(const char *display_id, const char *token) {
+    char path[PATH_MAX];
+    if (!display_id || !display_id[0] || !token || !token[0]) {
+        return;
+    }
+    per_display_token_path(display_id, path, sizeof(path));
+    save_token_file(path, token);
+}
+
+/* Pick the restore token for `requested` (may be NULL/""). An empty
+ * result means no usable cached token: let the portal show its dialog. */
+static void load_restore_token_for(const char *requested, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!requested || !requested[0]) {
+        load_restore_token(out, cap);
+        return;
+    }
+    char path[PATH_MAX];
+    per_display_token_path(requested, path, sizeof(path));
+    load_token_file(path, out, cap);
+    if (out[0]) {
+        fprintf(stderr, "[portal] using restore token cached for %s\n", requested);
+        return;
+    }
+    char known[64];
+    load_restore_token_display(known, sizeof(known));
+    if (known[0]) {
+        if (strcmp(known, requested) == 0) {
+            load_restore_token(out, cap);
+            if (out[0]) {
+                fprintf(stderr, "[portal] using restore token cached for %s\n", requested);
+            }
+        } else {
+            fprintf(stderr, "[portal] restore token is for %s, not requested %s; "
+                            "prompting for fresh selection\n",
+                    known, requested);
+        }
+        return;
+    }
+    /* Legacy token minted before per-display caching: the monitor it
+     * restores is unknown, and trusting it would silently stream the
+     * wrong output. Prompt once; stream identification then caches the
+     * result under the display the user actually picked. */
+    char legacy[512];
+    load_restore_token(legacy, sizeof(legacy));
+    if (legacy[0]) {
+        fprintf(stderr, "[portal] saved restore token has no known display; "
+                        "prompting for fresh selection (requested %s)\n",
+                requested);
+    }
+}
+
+/* Unlink cached token file(s) holding `token` (rejected by the portal). */
+static void discard_restore_token(const char *token, const char *requested) {
+    char path[PATH_MAX];
+    char cur[512];
+    if (!token || !token[0]) {
+        return;
+    }
+    restore_token_path(path, sizeof(path));
+    load_token_file(path, cur, sizeof(cur));
+    if (strcmp(cur, token) == 0) {
+        char dpath[PATH_MAX];
+        unlink(path);
+        restore_token_display_path(dpath, sizeof(dpath));
+        unlink(dpath);
+        fprintf(stderr, "[portal] discarded rejected restore token\n");
+    }
+    if (requested && requested[0]) {
+        per_display_token_path(requested, path, sizeof(path));
+        load_token_file(path, cur, sizeof(cur));
+        if (strcmp(cur, token) == 0) {
+            unlink(path);
+            fprintf(stderr, "[portal] discarded rejected restore token for %s\n", requested);
+        }
+    }
+}
+
 static int portal_create_session(portal_session_t *ps) {
     char token[64];
     char stoken[64];
@@ -782,7 +912,7 @@ static int portal_create_session(portal_session_t *ps) {
     }
     int code = portal_request_wait(ps);
     if (code < 0) {
-        return -1;
+        return -4; /* wait interrupted (stop requested) or bus error */
     }
     if (code != 0) {
         fprintf(stderr, "[portal] CreateSession denied (code %d)\n", code);
@@ -806,6 +936,7 @@ static int portal_select_sources(portal_session_t *ps, bool show_cursor) {
 
     int r;
     if (ps->restore_token[0]) {
+        ps->restore_token_sent = true;
         r = portal_method(ps, PORTAL_IFACE, "SelectSources", "oa{sv}",
                           ps->session_handle, 6,
                           "handle_token", "s", token,
@@ -828,7 +959,7 @@ static int portal_select_sources(portal_session_t *ps, bool show_cursor) {
     }
     int code = portal_request_wait(ps);
     if (code < 0) {
-        return -1;
+        return -4; /* wait interrupted (stop requested) or bus error */
     }
     if (code != 0) {
         fprintf(stderr, "[portal] SelectSources denied (code %d)\n", code);
@@ -849,7 +980,7 @@ static int portal_start(portal_session_t *ps) {
     }
     int code = portal_request_wait(ps);
     if (code < 0) {
-        return -1;
+        return -4; /* wait interrupted (stop requested) or bus error */
     }
     if (code == 1) {
         fprintf(stderr, "[portal] Start cancelled by user\n");
@@ -966,7 +1097,8 @@ static void portal_close(portal_session_t *ps) {
     }
 }
 
-static int portal_open_session(portal_session_t *ps, atomic_bool *stop_ref, bool show_cursor) {
+static int portal_open_session(portal_session_t *ps, atomic_bool *stop_ref, bool show_cursor,
+                               const char *requested_display, bool skip_restore_once) {
     memset(ps, 0, sizeof(*ps));
     ps->pw_fd    = -1;
     ps->stop_ref = stop_ref;
@@ -978,7 +1110,12 @@ static int portal_open_session(portal_session_t *ps, atomic_bool *stop_ref, bool
         return -1;
     }
 
-    load_restore_token(ps->restore_token, sizeof(ps->restore_token));
+    if (skip_restore_once) {
+        fprintf(stderr, "[portal] retrying without restore token\n");
+    } else {
+        load_restore_token_for(requested_display, ps->restore_token,
+                               sizeof(ps->restore_token));
+    }
 
     int rc = portal_create_session(ps);
     if (rc != 0) {
@@ -1040,6 +1177,9 @@ typedef struct tr_capture {
     atomic_bool   settle_req;
     atomic_bool   show_cursor;
     atomic_bool   restart_req;
+    /* One-shot: previous bring-up sent a restore token and it was
+     * rejected, so the retry must prompt instead of replaying it. */
+    atomic_bool   restore_token_skip_once;
     /* DMA-BUF capture: negotiated at stream setup when wanted (host enables
      * it only for VA-API sessions; NVENC cannot import the compositor's
      * buffers on hybrid hosts). Cleared permanently by
@@ -1557,6 +1697,15 @@ static void portal_identify_stream(tr_capture_t *cap) {
         pthread_mutex_lock(&cap->frame_mu);
         snprintf(cap->actual_display_id, sizeof(cap->actual_display_id), "%s", actual);
         pthread_mutex_unlock(&cap->frame_mu);
+        /* Cache the token under the display it actually streams, so a
+         * later request for this display reconnects silently while any
+         * other display prompts. portal_start already saved res_restore
+         * to the legacy single token file. */
+        const char *tok = ps->res_restore[0] ? ps->res_restore : ps->restore_token;
+        if (tok[0]) {
+            save_restore_token_display(actual);
+            save_per_display_restore_token(actual, tok);
+        }
         if (cap->display_id[0] && strcmp(actual, cap->display_id) != 0) {
             fprintf(stderr,
                     "[portal] WARNING: stream is %s (%ux%u @ %d,%d) but display "
@@ -1576,8 +1725,23 @@ static void portal_identify_stream(tr_capture_t *cap) {
 }
 
 static int portal_begin_stream(tr_capture_t *cap, bool want_cursor) {
-    int rc = portal_open_session(&cap->ps, &cap->stop_req, want_cursor);
+    bool skip_token = atomic_exchange(&cap->restore_token_skip_once, false);
+    int  rc         = portal_open_session(&cap->ps, &cap->stop_req, want_cursor,
+                                          cap->display_id, skip_token);
     if (rc != 0) {
+        if (cap->ps.restore_token_sent && (rc == -1 || rc == -3)) {
+            /* Cached token explicitly rejected (portal error/cancel
+             * response, as opposed to a wait interrupted by stop): drop
+             * it and let the bring-up retry prompt for a fresh selection
+             * instead of failing outright. -3 becomes retryable -1 here:
+             * with a token sent there was no dialog for the user to
+             * cancel, so this is a rejection, not a user cancel. */
+            discard_restore_token(cap->ps.restore_token, cap->display_id);
+            atomic_store(&cap->restore_token_skip_once, true);
+            if (rc == -3) {
+                rc = -1;
+            }
+        }
         return rc;
     }
     portal_identify_stream(cap);
@@ -1888,6 +2052,7 @@ static tr_capture_t *portal_create(const char *display_id, int target_fps,
     atomic_init(&cap->settle_req, false);
     atomic_init(&cap->show_cursor, true);
     atomic_init(&cap->restart_req, false);
+    atomic_init(&cap->restore_token_skip_once, false);
     atomic_init(&cap->dmabuf_wanted, true);
     atomic_init(&cap->dmabuf_disabled, false);
     for (int i = 0; i < TR_BUF_SLOTS; i++) {
@@ -1911,6 +2076,7 @@ static int portal_start_capture(tr_capture_t *cap) {
 
     atomic_store(&cap->stop_req, false);
     atomic_store(&cap->restart_req, false);
+    atomic_store(&cap->restore_token_skip_once, false);
     portal_slots_reset(cap);
 
     /* The portal dialog is answered on the capture thread; blocking here would
