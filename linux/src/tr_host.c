@@ -1602,6 +1602,13 @@ static void handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_
 
     tr_capture_t *new_cap = tr_capture_create(s->display_id, s->fps, on_capture_frame, on_capture_cursor, s);
     if (new_cap) tr_capture_set_show_cursor(new_cap, s->show_cursor);
+    /* DMA-BUF frames are only importable by VA-API on the rendering GPU;
+     * NVENC on a discrete GPU cannot import the compositor's buffers.
+     * Encode-failure downgrade remains as a backstop if encoder creation
+     * falls back to a different backend than preferred. */
+    if (new_cap && strcmp(tr_encoder_preferred_backend(), "vaapi") != 0) {
+        tr_capture_disable_dmabuf(new_cap);
+    }
     if (!new_cap || tr_capture_start(new_cap) != 0) {
         if (new_cap) tr_capture_destroy(new_cap);
         pthread_mutex_lock(&host->mu);
@@ -1915,6 +1922,9 @@ static void handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
         }
         tr_capture_t *new_cap = tr_capture_create(s->display_id, s->fps, on_capture_frame, on_capture_cursor, s);
         if (new_cap) tr_capture_set_show_cursor(new_cap, s->show_cursor);
+        if (new_cap && strcmp(tr_encoder_preferred_backend(), "vaapi") != 0) {
+            tr_capture_disable_dmabuf(new_cap);
+        }
         int crc = new_cap ? tr_capture_start(new_cap) : -1;
         if (crc == 0) {
             pthread_mutex_lock(&s->media_mu);

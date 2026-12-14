@@ -273,6 +273,13 @@ static void print_local_diagnostics(void) {
         printf("GPU/Enc:    renderD128=%s, encoder=%s, codecs=%s, gbm=%s\n",
                render_state, enc.backend, codecs, gbm_state);
     }
+    {
+        const char *enc_forced = getenv("TAILREMOTE_ENCODER");
+        if (enc_forced && enc_forced[0]) {
+            printf("Enc override: TAILREMOTE_ENCODER=%s (preferred=%s)\n", enc_forced,
+                   tr_encoder_preferred_backend());
+        }
+    }
 
     const char *pw_state = probe_pipewire_state();
     bool has_wl_clip = has_executable_in_path("wl-copy") && has_executable_in_path("wl-paste");

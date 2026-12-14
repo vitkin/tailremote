@@ -37,9 +37,16 @@ typedef void (*tr_packet_cb)(const tr_encoded_pkt_t *pkt, void *userdata);
 
 typedef struct tr_encoder tr_encoder_t;
 
-/* Create hardware encoder (auto-selects NVENC on NVIDIA, VA-API on Intel/AMD). */
+/* Create hardware encoder (auto-selects NVENC on NVIDIA, VA-API on Intel/AMD).
+ * $TAILREMOTE_ENCODER=nvenc|vaapi prefers that backend (e.g. VA-API on the
+ * iGPU of a hybrid laptop whose desktop renders on Intel while a discrete
+ * NVIDIA GPU is also present); falls back to auto-detect when unavailable. */
 tr_encoder_t *tr_encoder_create(const tr_encoder_cfg_t *cfg,
                                 tr_packet_cb on_pkt, void *userdata);
+
+/* Backend tr_encoder_create() will prefer: "nvenc", "vaapi", or "none".
+ * Resolved once (override when probeable, else NVENC→VA-API cascade). */
+const char *tr_encoder_preferred_backend(void);
 
 /* Encode one captured frame (DMA-BUF or SHM XRGB/ARGB). Returns 0 on success. */
 int tr_encoder_encode(tr_encoder_t *enc, const tr_frame_t *frame, bool force_idr);

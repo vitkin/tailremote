@@ -8,10 +8,13 @@
  * Flow:
  *   1. Wayland wl_output + zxdg_output_v1 -> display list.
  *   2. DBus ScreenCast portal: CreateSession / SelectSources / Start.
- *   3. OpenPipeWireRemote -> PipeWire stream in MemFd mode.
- *   4. Rotating SHM slots fed by the PipeWire process callback; the capture
- *      thread paces frames to target_fps, emulates Hyprland's post-change
- *      settle replays and forwards frames to the encoder callback.
+ *   3. OpenPipeWireRemote -> PipeWire stream. Buffers may be DMA-BUF
+ *      (zero-copy, when the host enabled it for a VA-API session) or MemFd.
+ *   4. Rotating slots fed by the PipeWire process callback: MemFd copies
+ *      into owned SHM, DMA-BUF buffers are held (not queued) in their slot
+ *      until encoding finishes. The capture thread paces frames to
+ *      target_fps, emulates Hyprland's post-change settle replays and
+ *      forwards frames to the encoder callback.
  *
  * The compositor owns output selection: the portal's source dialog is shown
  * to the user, so display_id only acts as a hint for stream identification.
@@ -57,6 +60,16 @@
 #define TR_DRM_FORMAT_XRGB8888 TR_FOURCC('X', 'R', '2', '4')
 #define TR_DRM_FORMAT_ABGR8888 TR_FOURCC('A', 'B', '2', '4')
 #define TR_DRM_FORMAT_XBGR8888 TR_FOURCC('X', 'B', '2', '4')
+
+/* DRM format modifiers offered when DMA-BUF capture is wanted (VA-API
+ * sessions). Vendor 0x01 is INTEL (drm_fourcc.h fourcc_mod_code). Linear is
+ * the default choice; the tiled variants are single-plane modifiers the
+ * Intel VA-API driver can import. CCS modifiers are deliberately not
+ * offered: tr_frame_t carries a single plane. */
+#define TR_DRM_MOD_LINEAR            0ULL
+#define TR_DRM_MOD_INTEL_X_TILED     (((uint64_t)0x01ULL << 56) | 1ULL)
+#define TR_DRM_MOD_INTEL_Y_TILED     (((uint64_t)0x01ULL << 56) | 2ULL)
+#define TR_DRM_MOD_INVALID           (~0ULL)
 
 #define TR_MAX_OUTPUTS 16
 #define TR_SETTLE_STEPS 6
@@ -996,12 +1009,17 @@ fail:
  * ========================================================================= */
 
 typedef struct {
-    uint8_t *data;
+    uint8_t *data;          /* owned SHM copy (MemFd mode) */
     size_t   cap;
     uint32_t w;
     uint32_t h;
     uint32_t stride;
     uint32_t drm_format;
+    uint64_t drm_modifier;  /* DMA-BUF mode */
+    uint64_t dmabuf_id;     /* stable per held buffer, VA-API cache key */
+    int      dmabuf_fd;     /* dup'd fd owned by this slot, -1 when none */
+    struct pw_buffer *pw_buf; /* held PipeWire buffer (DMA-BUF mode only) */
+    bool     is_dmabuf;
     uint64_t seq;
     int      state;
 } pslot_t;
@@ -1022,6 +1040,12 @@ typedef struct tr_capture {
     atomic_bool   settle_req;
     atomic_bool   show_cursor;
     atomic_bool   restart_req;
+    /* DMA-BUF capture: negotiated at stream setup when wanted (host enables
+     * it only for VA-API sessions; NVENC cannot import the compositor's
+     * buffers on hybrid hosts). Cleared permanently by
+     * tr_capture_disable_dmabuf, which restarts the stream MemFd-only. */
+    atomic_bool   dmabuf_wanted;
+    atomic_bool   dmabuf_disabled;
 
     portal_session_t ps;
     bool             session_open;
@@ -1037,7 +1061,9 @@ typedef struct tr_capture {
     uint32_t fmt_h;
     uint32_t fmt_stride;
     uint32_t drm_fmt;
+    uint64_t fmt_modifier;
     bool     format_ready;
+    bool     dmabuf_logged;
 
     pslot_t         slots[TR_BUF_SLOTS];
     pthread_mutex_t frame_mu;
@@ -1067,13 +1093,56 @@ static uint32_t spa_format_to_drm(enum spa_video_format fmt) {
     }
 }
 
+/* Process-wide DMA-BUF ids: the VA-API encoder cache keys on
+ * (fd, dmabuf_id), and an encoder can outlive a capture restart or display
+ * switch, so ids must never repeat while the process lives. */
+static atomic_uint_fast64_t g_next_dmabuf_id = 1;
+
+/* Clear a slot's DMA-BUF ownership. Caller holds frame_mu. The held
+ * PipeWire buffer, if any, is detached into *release (may be NULL) for the
+ * caller to queue back after unlocking — queueing needs the PipeWire
+ * thread-loop lock, and the process callback takes frame_mu while holding
+ * that lock, so taking it under frame_mu would invert the lock order. */
+static void slot_clear_dmabuf_locked(pslot_t *s, struct pw_buffer **release) {
+    if (s->dmabuf_fd >= 0) {
+        close(s->dmabuf_fd);
+        s->dmabuf_fd = -1;
+    }
+    s->dmabuf_id     = 0;
+    s->drm_modifier  = 0;
+    s->is_dmabuf     = false;
+    if (release) {
+        *release   = s->pw_buf;
+        s->pw_buf  = NULL;
+    } else {
+        /* Stream already destroyed (bring-up/destroy paths): the buffer
+         * died with the PipeWire pool, just drop the pointer. */
+        s->pw_buf = NULL;
+    }
+}
+
+static void pw_queue_buffers(tr_capture_t *cap, struct pw_buffer **bufs, int n) {
+    if (n <= 0 || !cap->pw_stream || !cap->pw_loop) {
+        return;
+    }
+    pw_thread_loop_lock(cap->pw_loop);
+    for (int i = 0; i < n; i++) {
+        if (bufs[i]) {
+            pw_stream_queue_buffer(cap->pw_stream, bufs[i]);
+        }
+    }
+    pw_thread_loop_unlock(cap->pw_loop);
+}
+
 static void portal_slots_reset(tr_capture_t *cap) {
     pthread_mutex_lock(&cap->frame_mu);
     for (int i = 0; i < TR_BUF_SLOTS; i++) {
+        slot_clear_dmabuf_locked(&cap->slots[i], NULL);
         cap->slots[i].state = SLOT_FREE;
         cap->slots[i].seq   = 0;
     }
     cap->cached_slot = -1;
+    cap->dmabuf_logged = false;
     pthread_mutex_unlock(&cap->frame_mu);
 }
 
@@ -1106,23 +1175,39 @@ static void on_pw_param_changed(void *data, uint32_t id, const struct spa_pod *p
         return;
     }
 
+    bool want_dmabuf = atomic_load(&cap->dmabuf_wanted) && !atomic_load(&cap->dmabuf_disabled);
+
     pthread_mutex_lock(&cap->frame_mu);
     cap->fmt_w        = info.size.width;
     cap->fmt_h        = info.size.height;
     cap->fmt_stride   = info.size.width * 4;
     cap->drm_fmt      = drm;
+    cap->fmt_modifier = info.modifier;
     cap->format_ready = true;
+    cap->dmabuf_logged = false;
     pthread_mutex_unlock(&cap->frame_mu);
 
     uint8_t buf[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
     const struct spa_pod *params[1];
-    params[0] = spa_pod_builder_add_object(&b,
-        SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-        SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 8),
-        SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
-        SPA_PARAM_BUFFERS_dataType,
-        SPA_POD_CHOICE_FLAGS_Int((1u << SPA_DATA_MemFd)));
+    /* DMA-BUF mode holds buffers in slots until the encoder is done with
+     * them (plus one settle cache), so ask for a deeper pool there. */
+    uint32_t data_types = (1u << SPA_DATA_MemFd) | (want_dmabuf ? (1u << SPA_DATA_DmaBuf) : 0u);
+    if (want_dmabuf) {
+        params[0] = spa_pod_builder_add_object(&b,
+            SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+            SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(6, 3, 8),
+            SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
+            SPA_PARAM_BUFFERS_dataType,
+            SPA_POD_CHOICE_FLAGS_Int(data_types));
+    } else {
+        params[0] = spa_pod_builder_add_object(&b,
+            SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+            SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 8),
+            SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
+            SPA_PARAM_BUFFERS_dataType,
+            SPA_POD_CHOICE_FLAGS_Int(data_types));
+    }
     if (cap->pw_stream) {
         pw_stream_update_params(cap->pw_stream, params, 1);
     }
@@ -1137,22 +1222,37 @@ static void on_pw_process(void *data) {
     struct pw_buffer *pb;
     while ((pb = pw_stream_dequeue_buffer(cap->pw_stream))) {
         struct spa_buffer *sb = pb->buffer;
-        if (!sb || sb->n_datas == 0 || !sb->datas[0].data || !sb->datas[0].chunk) {
+        if (!sb || sb->n_datas == 0 || !sb->datas[0].chunk) {
             pw_stream_queue_buffer(cap->pw_stream, pb);
             continue;
         }
-        struct spa_data *d = &sb->datas[0];
-        uint32_t w = 0;
-        uint32_t h = 0;
-        uint32_t stride = 0;
-        uint32_t drm = 0;
+        struct spa_data *d       = &sb->datas[0];
+        bool             is_dma  = (d->type == SPA_DATA_DmaBuf && d->fd >= 0);
+        bool             want_dma = atomic_load(&cap->dmabuf_wanted) &&
+                                    !atomic_load(&cap->dmabuf_disabled);
+        if (!is_dma && !d->data) {
+            pw_stream_queue_buffer(cap->pw_stream, pb);
+            continue;
+        }
+        if (is_dma && !want_dma) {
+            /* Stream negotiated before DMA-BUF was disabled: drop frames
+             * until the MemFd restart lands. */
+            pw_stream_queue_buffer(cap->pw_stream, pb);
+            continue;
+        }
+        uint32_t w        = 0;
+        uint32_t h        = 0;
+        uint32_t stride   = 0;
+        uint32_t drm      = 0;
+        uint64_t modifier = TR_DRM_MOD_INVALID;
 
         pthread_mutex_lock(&cap->frame_mu);
         if (cap->format_ready) {
-            w      = cap->fmt_w;
-            h      = cap->fmt_h;
-            stride = cap->fmt_stride;
-            drm    = cap->drm_fmt;
+            w        = cap->fmt_w;
+            h        = cap->fmt_h;
+            stride   = cap->fmt_stride;
+            drm      = cap->drm_fmt;
+            modifier = cap->fmt_modifier;
         }
         pthread_mutex_unlock(&cap->frame_mu);
 
@@ -1164,12 +1264,14 @@ static void on_pw_process(void *data) {
             stride = (uint32_t)d->chunk->stride;
         }
         size_t need = (size_t)stride * h;
-        if (d->chunk->size < need) {
+        if (!is_dma && d->chunk->size < need) {
             pw_stream_queue_buffer(cap->pw_stream, pb);
             continue;
         }
 
-        int slot = -1;
+        int                slot = -1;
+        struct pw_buffer  *evicted[TR_BUF_SLOTS];
+        int                n_evicted = 0;
         pthread_mutex_lock(&cap->frame_mu);
         for (int i = 0; i < TR_BUF_SLOTS; i++) {
             if (cap->slots[i].state == SLOT_FREE) {
@@ -1189,14 +1291,63 @@ static void on_pw_process(void *data) {
                 }
             }
             if (oldest >= 0) {
+                slot_clear_dmabuf_locked(&cap->slots[oldest], &evicted[n_evicted]);
+                if (evicted[n_evicted]) {
+                    n_evicted++;
+                }
                 cap->slots[oldest].state = SLOT_FREE;
+                cap->slots[oldest].seq   = 0;
                 slot = oldest;
             }
         }
         if (slot >= 0) {
+            /* A FREE slot should already be clean; make sure no stale
+             * DMA-BUF fd survives a previous mode. */
+            slot_clear_dmabuf_locked(&cap->slots[slot], &evicted[n_evicted]);
+            if (evicted[n_evicted]) {
+                n_evicted++;
+            }
             cap->slots[slot].state = SLOT_WRITING;
         }
         pthread_mutex_unlock(&cap->frame_mu);
+        /* We're on the PipeWire thread: queueing evicted buffers here is
+         * the normal process-callback context. */
+        for (int i = 0; i < n_evicted; i++) {
+            pw_stream_queue_buffer(cap->pw_stream, evicted[i]);
+        }
+
+        if (slot >= 0 && is_dma) {
+            pslot_t *s      = &cap->slots[slot];
+            int      dup_fd = fcntl((int)d->fd, F_DUPFD_CLOEXEC, 3);
+            if (dup_fd < 0) {
+                pthread_mutex_lock(&cap->frame_mu);
+                s->state = SLOT_FREE;
+                pthread_mutex_unlock(&cap->frame_mu);
+                pw_stream_queue_buffer(cap->pw_stream, pb);
+                continue;
+            }
+            pthread_mutex_lock(&cap->frame_mu);
+            s->w            = w;
+            s->h            = h;
+            s->stride       = stride;
+            s->drm_format   = drm;
+            s->drm_modifier = (modifier == TR_DRM_MOD_INVALID) ? TR_DRM_MOD_LINEAR : modifier;
+            s->dmabuf_fd    = dup_fd;
+            s->dmabuf_id    = atomic_fetch_add(&g_next_dmabuf_id, 1);
+            s->pw_buf       = pb; /* held until slot is recycled */
+            s->is_dmabuf    = true;
+            s->seq          = ++cap->seq_counter;
+            s->state        = SLOT_READY;
+            if (!cap->dmabuf_logged) {
+                cap->dmabuf_logged = true;
+                fprintf(stderr,
+                        "[portal] DMA-BUF stream: %ux%u stride=%u modifier=0x%llx\n",
+                        w, h, stride, (unsigned long long)s->drm_modifier);
+            }
+            pthread_cond_broadcast(&cap->frame_cv);
+            pthread_mutex_unlock(&cap->frame_mu);
+            continue; /* pb deliberately NOT queued: slot owns it */
+        }
 
         if (slot >= 0) {
             pslot_t *s = &cap->slots[slot];
@@ -1214,6 +1365,7 @@ static void on_pw_process(void *data) {
                 s->h          = h;
                 s->stride     = stride;
                 s->drm_format = drm;
+                s->is_dmabuf  = false;
                 s->seq        = ++cap->seq_counter;
                 s->state      = SLOT_READY;
                 pthread_cond_broadcast(&cap->frame_cv);
@@ -1294,18 +1446,39 @@ static int portal_pw_start(tr_capture_t *cap) {
         fr = SPA_FRACTION(cap->target_fps, 1);
     }
 
+    bool want_dmabuf = atomic_load(&cap->dmabuf_wanted) && !atomic_load(&cap->dmabuf_disabled);
+
     const struct spa_pod *params[1];
-    params[0] = spa_pod_builder_add_object(&b,
-        SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-        SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
-        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-        SPA_FORMAT_VIDEO_format,
-        SPA_POD_CHOICE_ENUM_Id(4,
-                               SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA,
-                               SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_RGBA),
-        SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&def, &minr, &maxr),
-        SPA_FORMAT_VIDEO_framerate,
-        SPA_POD_CHOICE_RANGE_Fraction(&fr, &frmin, &frmax));
+    if (want_dmabuf) {
+        params[0] = spa_pod_builder_add_object(&b,
+            SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+            SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+            SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+            SPA_FORMAT_VIDEO_format,
+            SPA_POD_CHOICE_ENUM_Id(4,
+                                   SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA,
+                                   SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_RGBA),
+            SPA_FORMAT_VIDEO_modifier,
+            SPA_POD_CHOICE_ENUM_Long(3,
+                                     TR_DRM_MOD_LINEAR,
+                                     TR_DRM_MOD_INTEL_X_TILED,
+                                     TR_DRM_MOD_INTEL_Y_TILED),
+            SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&def, &minr, &maxr),
+            SPA_FORMAT_VIDEO_framerate,
+            SPA_POD_CHOICE_RANGE_Fraction(&fr, &frmin, &frmax));
+    } else {
+        params[0] = spa_pod_builder_add_object(&b,
+            SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+            SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+            SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+            SPA_FORMAT_VIDEO_format,
+            SPA_POD_CHOICE_ENUM_Id(4,
+                                   SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA,
+                                   SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_RGBA),
+            SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&def, &minr, &maxr),
+            SPA_FORMAT_VIDEO_framerate,
+            SPA_POD_CHOICE_RANGE_Fraction(&fr, &frmin, &frmax));
+    }
 
     int rc = pw_stream_connect(cap->pw_stream, PW_DIRECTION_INPUT, cap->ps.res_node,
                                PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
@@ -1444,6 +1617,8 @@ static void portal_pw_stop(tr_capture_t *cap) {
     }
     cap->pw_started   = false;
     cap->format_ready = false;
+    cap->fmt_modifier = TR_DRM_MOD_INVALID;
+    cap->dmabuf_logged = false;
 }
 
 /* =========================================================================
@@ -1461,7 +1636,8 @@ static void portal_emit_slot(tr_capture_t *cap, int idx, bool is_settle) {
         return;
     }
     s = &cap->slots[idx];
-    if (s->state != SLOT_READY || !s->data) {
+    if (s->state != SLOT_READY || (!s->is_dmabuf && !s->data) ||
+        (s->is_dmabuf && s->dmabuf_fd < 0)) {
         pthread_mutex_unlock(&cap->frame_mu);
         return;
     }
@@ -1472,34 +1648,53 @@ static void portal_emit_slot(tr_capture_t *cap, int idx, bool is_settle) {
     }
 
     memset(&f, 0, sizeof(f));
-    f.width        = s->w;
-    f.height       = s->h;
-    f.stride       = s->stride;
-    f.drm_format   = s->drm_format;
-    f.drm_modifier = 0;
-    f.dmabuf_fd    = -1;
-    f.shm_data     = s->data;
-    f.shm_size     = (size_t)s->stride * s->h;
-    f.pts_us       = mono_us();
-    f.is_dmabuf    = false;
-    f.is_settle    = is_settle;
-    f.y_invert     = false;
+    f.width      = s->w;
+    f.height     = s->h;
+    f.stride     = s->stride;
+    f.drm_format = s->drm_format;
+    f.pts_us     = mono_us();
+    f.is_settle  = is_settle;
+    f.y_invert   = false;
+    if (s->is_dmabuf) {
+        /* Slot keeps owning the fd and holds the PipeWire buffer queued
+         * nowhere until this slot is retired, so the encoder's import
+         * stays valid for the whole callback (and settle replays). */
+        f.is_dmabuf    = true;
+        f.dmabuf_fd    = s->dmabuf_fd;
+        f.dmabuf_id    = s->dmabuf_id;
+        f.drm_modifier = s->drm_modifier;
+        f.shm_data     = NULL;
+        f.shm_size     = 0;
+    } else {
+        f.is_dmabuf    = false;
+        f.dmabuf_fd    = -1;
+        f.dmabuf_id    = 0;
+        f.drm_modifier = 0;
+        f.shm_data     = s->data;
+        f.shm_size     = (size_t)s->stride * s->h;
+    }
     pthread_mutex_unlock(&cap->frame_mu);
 
     if (cap->on_frame) {
         cap->on_frame(&f, cap->userdata);
     }
 
+    struct pw_buffer *release = NULL;
     pthread_mutex_lock(&cap->frame_mu);
     s->state = SLOT_READY;
     if (!is_settle && old_cached >= 0 && old_cached != idx) {
         pslot_t *o = &cap->slots[old_cached];
         if (o->state == SLOT_READY) {
+            slot_clear_dmabuf_locked(o, &release);
             o->state = SLOT_FREE;
             o->seq   = 0;
         }
     }
     pthread_mutex_unlock(&cap->frame_mu);
+    if (release) {
+        struct pw_buffer *one = release;
+        pw_queue_buffers(cap, &one, 1);
+    }
 }
 
 static int portal_newest_ready(tr_capture_t *cap) {
@@ -1693,6 +1888,11 @@ static tr_capture_t *portal_create(const char *display_id, int target_fps,
     atomic_init(&cap->settle_req, false);
     atomic_init(&cap->show_cursor, true);
     atomic_init(&cap->restart_req, false);
+    atomic_init(&cap->dmabuf_wanted, true);
+    atomic_init(&cap->dmabuf_disabled, false);
+    for (int i = 0; i < TR_BUF_SLOTS; i++) {
+        cap->slots[i].dmabuf_fd = -1;
+    }
 
     pthread_mutex_init(&cap->frame_mu, NULL);
     pthread_cond_init(&cap->frame_cv, NULL);
@@ -1762,8 +1962,23 @@ static void portal_set_show_cursor(tr_capture_t *cap, bool show) {
 }
 
 static void portal_disable_dmabuf(tr_capture_t *cap) {
-    /* Portal backend is MemFd-only; nothing to downgrade. */
-    (void)cap;
+    if (!cap) {
+        return;
+    }
+    /* Idempotent: the host calls this both pre-start (non-VA-API sessions)
+     * and on encode failure. First call permanently stops offering
+     * DMA-BUF and, when running, restarts the stream MemFd-only via the
+     * capture thread (which also closes held slot fds/buffers). */
+    if (atomic_exchange(&cap->dmabuf_disabled, true)) {
+        return;
+    }
+    atomic_store(&cap->dmabuf_wanted, false);
+    if (atomic_load(&cap->started)) {
+        atomic_store(&cap->restart_req, true);
+        pthread_mutex_lock(&cap->frame_mu);
+        pthread_cond_broadcast(&cap->frame_cv);
+        pthread_mutex_unlock(&cap->frame_mu);
+    }
 }
 
 static void portal_actual_display_id(tr_capture_t *cap, char *out, size_t out_size) {
@@ -1794,6 +2009,10 @@ static void portal_destroy(tr_capture_t *cap) {
         portal_close(&cap->ps);
     }
     for (int i = 0; i < TR_BUF_SLOTS; i++) {
+        if (cap->slots[i].dmabuf_fd >= 0) {
+            close(cap->slots[i].dmabuf_fd);
+            cap->slots[i].dmabuf_fd = -1;
+        }
         free(cap->slots[i].data);
         cap->slots[i].data = NULL;
     }
