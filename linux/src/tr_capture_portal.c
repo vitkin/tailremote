@@ -1008,6 +1008,7 @@ typedef struct {
 
 typedef struct tr_capture {
     char         display_id[64];
+    char         actual_display_id[64];
     int          target_fps;
     tr_frame_cb  on_frame;
     tr_cursor_cb on_cursor;
@@ -1340,11 +1341,69 @@ static int portal_pw_start(tr_capture_t *cap) {
     return 0;
 }
 
+/* Identify which enumerated output the portal stream actually is, by
+ * matching the Start-response position/size against wl_output geometry.
+ * The portal (and any restore token) chooses the real source; the viewer's
+ * requested display_id is only a hint, so a mismatch is expected on KDE
+ * whenever the token was minted for a different monitor. */
+static void portal_identify_stream(tr_capture_t *cap) {
+    portal_session_t *ps = &cap->ps;
+    cap->actual_display_id[0] = '\0';
+    if (!ps->res_has_stream) {
+        return;
+    }
+
+    tr_display_t list[TR_MAX_OUTPUTS];
+    int          n = portal_list_displays(list, TR_MAX_OUTPUTS);
+    const char  *actual = NULL;
+    if (n > 0) {
+        for (int i = 0; i < n && !actual; i++) {
+            if (list[i].x == ps->res_x && list[i].y == ps->res_y) {
+                actual = list[i].id;
+            }
+        }
+        if (!actual && ps->res_w > 0) {
+            const char *only = NULL;
+            int         matches = 0;
+            for (int i = 0; i < n; i++) {
+                if ((uint32_t)list[i].width == ps->res_w &&
+                    (uint32_t)list[i].height == ps->res_h) {
+                    only = list[i].id;
+                    matches++;
+                }
+            }
+            if (matches == 1) {
+                actual = only;
+            }
+        }
+    }
+
+    if (actual) {
+        snprintf(cap->actual_display_id, sizeof(cap->actual_display_id), "%s", actual);
+        if (cap->display_id[0] && strcmp(actual, cap->display_id) != 0) {
+            fprintf(stderr,
+                    "[portal] WARNING: stream is %s (%ux%u @ %d,%d) but display "
+                    "%s was requested; portal/restore-token selection wins\n",
+                    actual, ps->res_w, ps->res_h, ps->res_x, ps->res_y,
+                    cap->display_id);
+        } else {
+            fprintf(stderr, "[portal] stream is %s (%ux%u @ %d,%d)\n", actual,
+                    ps->res_w, ps->res_h, ps->res_x, ps->res_y);
+        }
+    } else {
+        fprintf(stderr,
+                "[portal] stream identity unknown (%ux%u @ %d,%d), requested %s\n",
+                ps->res_w, ps->res_h, ps->res_x, ps->res_y,
+                cap->display_id[0] ? cap->display_id : "(none)");
+    }
+}
+
 static int portal_begin_stream(tr_capture_t *cap, bool want_cursor) {
     int rc = portal_open_session(&cap->ps, &cap->stop_req, want_cursor);
     if (rc != 0) {
         return rc;
     }
+    portal_identify_stream(cap);
     rc = portal_pw_start(cap);
     if (rc != 0) {
         portal_close(&cap->ps);
