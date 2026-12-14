@@ -1,7 +1,7 @@
 # KDE Plasma capture backend plan
 
-Status: Phase 0+1 implemented and verified on Kubuntu 26.04 (2026-12-14);
-Phase 2 (DMA-BUF) and Phase 3 (RemoteDesktop input parity) pending.
+Status: Phase 0+1+3 implemented and verified on Kubuntu 26.04 (2026-12-14);
+Phase 2 (DMA-BUF) pending/deferred.
 Target: Kubuntu 26.04, KDE Plasma 6.6 Wayland, xdg-desktop-portal 1.21, PipeWire 1.6.
 
 ## Verified on the target system
@@ -50,9 +50,19 @@ Consequence: capture must be rewritten as a ScreenCast-portal + PipeWire backend
   never freeze while the user picks a screen; failures surface via logs
   and the absence of frames rather than a synchronous start error.
 - `ctest` passes (2/2); build is `-Wall -Wextra -Werror` clean.
+- **Phase 3 input verified (2026-12-14, tag `v2.0.0+kde3`)**: RemoteDesktop
+  portal + libei backend (`tr_input_portal.c`, dispatcher split mirroring
+  capture). Handshake runs on a dedicated thread; `ConnectToEIS` fd feeds
+  an libei sender loop; absolute pointer maps through the EIS region
+  narrowed to the target `wl_output`; restore token
+  (`portal-input-restore-token`, 0600) reconnects silently. KDE impl quirk:
+  `SelectDevices` must carry both `devices` (spec) and `types` (key the KDE
+  impl reads) or it fails with "no devices to remotely control". Pacstall
+  `2.0.0+kde3-pacstall1` adds `libei-dev`/`libei1`; `tailremote status`
+  reports `Input: backend=portal, remotedesktop-portal=ok`.
 - Not yet done: DMA-BUF negotiation (Phase 2, MemFd-only is sufficient for
-  NVENC which rejects dmabuf here), RemoteDesktop/libei input, virtual
-  displays, DPMS wake (Phase 3).
+  NVENC which rejects dmabuf here), virtual displays (host-model change),
+  DPMS wake.
 
 ## Architecture
 
@@ -183,6 +193,7 @@ Mirror `tr_capture_hypr.c` state machine:
 
 ### Phase 3: KDE parity
 - RemoteDesktop/libei input backend; virtual display investigation (host model change); ScreenSaver wake/DPMS; docs/README KDE caveats; package recipe build validation.
+- Input backend ✅ implemented + live-verified (kde3): EIS connects, absolute/relative/keyboard devices resume, token reuse silent, real binary starts clean. Remaining: virtual-display host model, DPMS wake.
 
 ## Risks
 
