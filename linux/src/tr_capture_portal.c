@@ -86,6 +86,7 @@
 #define PORTAL_SESSION_IFACE "org.freedesktop.portal.Session"
 
 #define PORTAL_SOURCE_MONITOR 1u
+#define PORTAL_SOURCE_VIRTUAL 4u
 #define PORTAL_CURSOR_HIDDEN 1u
 #define PORTAL_CURSOR_EMBEDDED 2u
 
@@ -100,6 +101,12 @@ static int64_t mono_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000LL + (int64_t)ts.tv_nsec / 1000LL;
+}
+
+/* KWin names portal-created virtual outputs "Virtual-…" (a real wl_output
+ * while the VIRTUAL ScreenCast session lives). */
+static bool portal_is_virtual_id(const char *id) {
+    return id && strncmp(id, "Virtual-", 8) == 0;
 }
 
 /* =========================================================================
@@ -365,7 +372,7 @@ static int portal_enum_outputs(tr_display_t *out, int max_out) {
         d->scale      = e->scale > 0 ? (float)e->scale : 1.0f;
         d->refresh_hz = e->refresh_mhz > 0 ? (e->refresh_mhz + 500) / 1000 : 60;
         d->primary    = (n == 0);
-        d->headless   = false;
+        d->headless   = portal_is_virtual_id(d->id);
         n++;
     }
 
@@ -901,7 +908,11 @@ static void discard_restore_token(const char *token, const char *requested) {
 static int portal_create_session(portal_session_t *ps) {
     char token[64];
     char stoken[64];
-    snprintf(stoken, sizeof(stoken), "tailremote_%u", (unsigned)getpid());
+    /* Unique per session: the long-lived virtual-display keeper session
+     * coexists with per-capture sessions in this process. */
+    static atomic_uint g_session_seq;
+    unsigned seq = atomic_fetch_add(&g_session_seq, 1u) + 1u;
+    snprintf(stoken, sizeof(stoken), "tailremote_%u_%u", (unsigned)getpid(), seq);
     if (portal_request_begin(ps, token, sizeof(token)) != 0) {
         return -1;
     }
@@ -968,7 +979,38 @@ static int portal_select_sources(portal_session_t *ps, bool show_cursor) {
     return 0;
 }
 
-static int portal_start(portal_session_t *ps) {
+/* VIRTUAL source: KWin creates a real output (1920x1080, appended to the
+ * layout) for the lifetime of the session. No dialog, no restore token;
+ * resolution is not selectable through the portal. The cursor is always
+ * embedded because the session is shared by every capture on the virtual
+ * display, so per-capture cursor-mode restarts cannot apply. */
+static int portal_select_sources_virtual(portal_session_t *ps) {
+    char token[64];
+    if (portal_request_begin(ps, token, sizeof(token)) != 0) {
+        return -1;
+    }
+    int r = portal_method(ps, PORTAL_IFACE, "SelectSources", "oa{sv}",
+                          ps->session_handle, 5,
+                          "handle_token", "s", token,
+                          "types", "u", (uint32_t)PORTAL_SOURCE_VIRTUAL,
+                          "multiple", "b", (int)0,
+                          "cursor_mode", "u", (uint32_t)PORTAL_CURSOR_EMBEDDED,
+                          "persist_mode", "u", (uint32_t)0);
+    if (r != 0) {
+        return -1;
+    }
+    int code = portal_request_wait(ps);
+    if (code < 0) {
+        return -4;
+    }
+    if (code != 0) {
+        fprintf(stderr, "[portal] SelectSources(VIRTUAL) denied (code %d)\n", code);
+        return code == 1 ? -3 : -1;
+    }
+    return 0;
+}
+
+static int portal_start(portal_session_t *ps, bool save_restore) {
     char token[64];
     if (portal_request_begin(ps, token, sizeof(token)) != 0) {
         return -1;
@@ -994,23 +1036,23 @@ static int portal_start(portal_session_t *ps) {
         fprintf(stderr, "[portal] Start returned no streams\n");
         return -1;
     }
-    if (ps->res_restore[0]) {
+    if (save_restore && ps->res_restore[0]) {
         save_restore_token(ps->res_restore);
         fprintf(stderr, "[portal] restore token saved (%zu bytes)\n",
                 strlen(ps->res_restore));
-    } else {
+    } else if (save_restore) {
         fprintf(stderr, "[portal] WARNING: no restore_token returned; "
                         "subsequent connections will re-prompt\n");
     }
     return 0;
 }
 
-static int portal_open_remote(portal_session_t *ps) {
+static int portal_open_remote_fd(sd_bus *bus, const char *session_handle, int *fd_out) {
     sd_bus_error err = SD_BUS_ERROR_NULL;
     sd_bus_message *reply = NULL;
-    int r = sd_bus_call_method(ps->bus, PORTAL_DEST, PORTAL_PATH, PORTAL_IFACE,
+    int r = sd_bus_call_method(bus, PORTAL_DEST, PORTAL_PATH, PORTAL_IFACE,
                                "OpenPipeWireRemote", &err, &reply, "oa{sv}",
-                               ps->session_handle, 0);
+                               session_handle, 0);
     if (r < 0) {
         fprintf(stderr, "[portal] OpenPipeWireRemote failed: %s\n",
                 err.message ? err.message : strerror(-r));
@@ -1030,8 +1072,12 @@ static int portal_open_remote(portal_session_t *ps) {
     if (dup_fd < 0) {
         return -1;
     }
-    ps->pw_fd = dup_fd;
+    *fd_out = dup_fd;
     return 0;
+}
+
+static int portal_open_remote(portal_session_t *ps) {
+    return portal_open_remote_fd(ps->bus, ps->session_handle, &ps->pw_fd);
 }
 
 static void portal_inhibit(portal_session_t *ps) {
@@ -1125,7 +1171,7 @@ static int portal_open_session(portal_session_t *ps, atomic_bool *stop_ref, bool
     if (rc != 0) {
         goto fail;
     }
-    rc = portal_start(ps);
+    rc = portal_start(ps, true);
     if (rc != 0) {
         goto fail;
     }
@@ -1139,6 +1185,147 @@ static int portal_open_session(portal_session_t *ps, atomic_bool *stop_ref, bool
 fail:
     portal_close(ps);
     return rc;
+}
+
+/* =========================================================================
+ * Virtual display keeper
+ *
+ * KWin's VIRTUAL ScreenCast source creates a real wl_output that exists
+ * only while its session lives, and windows/content land on that output.
+ * A capture session therefore cannot start its own VIRTUAL session (it
+ * would stream a second, empty output); instead one long-lived keeper
+ * session owns the virtual output and each capture on the virtual display
+ * fans out from the keeper's PipeWire node via its own
+ * OpenPipeWireRemote call. Closing the keeper session removes the output.
+ * ========================================================================= */
+
+static pthread_mutex_t g_keeper_mu = PTHREAD_MUTEX_INITIALIZER;
+static portal_session_t g_keeper_ps;
+static bool             g_keeper_active;
+static char             g_keeper_output[64];
+static uint32_t         g_keeper_node;
+static uint32_t         g_keeper_w;
+static uint32_t         g_keeper_h;
+static atomic_bool      g_keeper_stop; /* never set: keeper waits are not stoppable */
+
+static void keeper_invalidate_disp_cache(void) {
+    pthread_mutex_lock(&g_disp_mu);
+    g_disp_cache_count = 0;
+    g_disp_cache_us    = 0;
+    pthread_mutex_unlock(&g_disp_mu);
+}
+
+/* Wake outputs that DPMS/idle turned off. KWin owns
+ * org.freedesktop.ScreenSaver; SimulateUserActivity resets its idle
+ * timer, which powers outputs back on before the first frames arrive. */
+static void portal_wake_displays(void) {
+    sd_bus *bus = NULL;
+    if (sd_bus_open_user(&bus) < 0 || !bus) {
+        return;
+    }
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    sd_bus_message *reply = NULL;
+    int r = sd_bus_call_method(bus, "org.freedesktop.ScreenSaver", "/ScreenSaver",
+                               "org.freedesktop.ScreenSaver", "SimulateUserActivity",
+                               &err, &reply, NULL);
+    if (r < 0) {
+        fprintf(stderr, "[portal] display wake failed: %s\n",
+                err.message ? err.message : strerror(-r));
+    }
+    sd_bus_error_free(&err);
+    if (reply) {
+        sd_bus_message_unref(reply);
+    }
+    sd_bus_flush_close_unref(bus);
+}
+
+/* Caller holds g_keeper_mu. Requested geometry is advisory only: KWin
+ * fixes VIRTUAL outputs at the size reported by Start (1920x1080). */
+static int keeper_ensure_locked(int req_w, int req_h) {
+    if (g_keeper_active) {
+        return 0;
+    }
+
+    tr_display_t before[TR_MAX_OUTPUTS];
+    int nb = portal_enum_outputs(before, TR_MAX_OUTPUTS);
+    if (nb < 0) {
+        nb = 0;
+    }
+
+    memset(&g_keeper_ps, 0, sizeof(g_keeper_ps));
+    g_keeper_ps.pw_fd    = -1;
+    g_keeper_ps.stop_ref = &g_keeper_stop;
+
+    int rc = sd_bus_open_user(&g_keeper_ps.bus);
+    if (rc < 0) {
+        fprintf(stderr, "[portal] virtual keeper: user bus unavailable: %s\n",
+                strerror(-rc));
+        g_keeper_ps.bus = NULL;
+        return -1;
+    }
+
+    rc = portal_create_session(&g_keeper_ps);
+    if (rc == 0) {
+        rc = portal_select_sources_virtual(&g_keeper_ps);
+    }
+    if (rc == 0) {
+        rc = portal_start(&g_keeper_ps, false);
+    }
+    if (rc != 0) {
+        fprintf(stderr, "[portal] virtual keeper session failed (rc %d)\n", rc);
+        portal_close(&g_keeper_ps);
+        return -1;
+    }
+    portal_inhibit(&g_keeper_ps);
+    g_keeper_node = g_keeper_ps.res_node;
+    g_keeper_w    = g_keeper_ps.res_w;
+    g_keeper_h    = g_keeper_ps.res_h;
+
+    /* The new wl_output appears asynchronously; poll for a Virtual-*
+     * output that was not in the pre-session snapshot. */
+    char out_name[64] = {0};
+    for (int i = 0; i < 30 && !out_name[0]; i++) {
+        tr_display_t now[TR_MAX_OUTPUTS];
+        int n = portal_enum_outputs(now, TR_MAX_OUTPUTS);
+        for (int j = 0; j < n && !out_name[0]; j++) {
+            if (!portal_is_virtual_id(now[j].id)) {
+                continue;
+            }
+            bool seen_before = false;
+            for (int k = 0; k < nb; k++) {
+                if (strcmp(now[j].id, before[k].id) == 0) {
+                    seen_before = true;
+                    break;
+                }
+            }
+            if (!seen_before) {
+                snprintf(out_name, sizeof(out_name), "%s", now[j].id);
+            }
+        }
+        if (!out_name[0]) {
+            struct timespec ts = {.tv_sec = 0, .tv_nsec = 100000000L};
+            nanosleep(&ts, NULL);
+        }
+    }
+    if (!out_name[0]) {
+        fprintf(stderr, "[portal] virtual session started but no new Virtual-* "
+                        "output appeared\n");
+        portal_close(&g_keeper_ps);
+        return -1;
+    }
+
+    snprintf(g_keeper_output, sizeof(g_keeper_output), "%s", out_name);
+    g_keeper_active = true;
+    keeper_invalidate_disp_cache();
+    if ((uint32_t)req_w != g_keeper_w || (uint32_t)req_h != g_keeper_h) {
+        fprintf(stderr, "[portal] virtual display %s is %ux%u (KWin fixed; "
+                        "requested %dx%d)\n",
+                g_keeper_output, g_keeper_w, g_keeper_h, req_w, req_h);
+    } else {
+        fprintf(stderr, "[portal] virtual display %s (%ux%u) ready\n",
+                g_keeper_output, g_keeper_w, g_keeper_h);
+    }
+    return 0;
 }
 
 /* =========================================================================
@@ -1740,7 +1927,82 @@ static bool portal_stream_mismatched(tr_capture_t *cap) {
            strcmp(cap->actual_display_id, cap->display_id) != 0;
 }
 
+/* Stream the keeper's virtual output: borrow a fresh PipeWire remote fd
+ * from the keeper session and connect to its node. cap->ps carries no bus
+ * or session handle, so the usual portal_close on stop is a no-op (the
+ * keeper session - and the output - survive individual captures). */
+static int portal_begin_stream_virtual(tr_capture_t *cap) {
+    char out_name[64];
+    uint32_t node, w, h;
+    int32_t x = 0, y = 0;
+
+    pthread_mutex_lock(&g_keeper_mu);
+    if (!g_keeper_active && keeper_ensure_locked(1920, 1080) != 0) {
+        pthread_mutex_unlock(&g_keeper_mu);
+        return -1;
+    }
+    snprintf(out_name, sizeof(out_name), "%s", g_keeper_output);
+    node = g_keeper_node;
+    w    = g_keeper_w;
+    h    = g_keeper_h;
+    if (strcmp(cap->display_id, out_name) != 0) {
+        fprintf(stderr, "[portal] requested virtual display %s superseded by %s\n",
+                cap->display_id, out_name);
+    }
+
+    memset(&cap->ps, 0, sizeof(cap->ps));
+    cap->ps.pw_fd          = -1;
+    cap->ps.stop_ref       = &cap->stop_req;
+    cap->ps.res_has_stream = true;
+    cap->ps.res_node       = node;
+    cap->ps.res_w          = w;
+    cap->ps.res_h          = h;
+
+    int fd = -1;
+    int rc = portal_open_remote_fd(g_keeper_ps.bus, g_keeper_ps.session_handle, &fd);
+    pthread_mutex_unlock(&g_keeper_mu);
+    if (rc != 0) {
+        return -1;
+    }
+    cap->ps.pw_fd = fd;
+
+    tr_display_t list[TR_MAX_OUTPUTS];
+    int n = portal_list_displays(list, TR_MAX_OUTPUTS);
+    for (int i = 0; i < n; i++) {
+        if (strcmp(list[i].id, out_name) == 0) {
+            x = list[i].x;
+            y = list[i].y;
+            break;
+        }
+    }
+    cap->ps.res_x = x;
+    cap->ps.res_y = y;
+
+    rc = portal_pw_start(cap);
+    if (rc != 0) {
+        portal_close(&cap->ps);
+        cap->session_open = false;
+        return -1;
+    }
+    cap->session_open = true;
+
+    pthread_mutex_lock(&cap->frame_mu);
+    snprintf(cap->actual_display_id, sizeof(cap->actual_display_id), "%s", out_name);
+    pthread_mutex_unlock(&cap->frame_mu);
+    fprintf(stderr, "[portal] streaming virtual display %s (%ux%u @ %d,%d)\n",
+            out_name, w, h, x, y);
+    return 0;
+}
+
 static int portal_begin_stream(tr_capture_t *cap, bool want_cursor) {
+    if (portal_is_virtual_id(cap->display_id)) {
+        if (portal_begin_stream_virtual(cap) == 0) {
+            return 0;
+        }
+        fprintf(stderr, "[portal] virtual keeper unavailable for %s; falling "
+                        "back to monitor selection\n",
+                cap->display_id);
+    }
     bool skip_token = atomic_exchange(&cap->restore_token_skip_once, false);
     int  rc         = portal_open_session(&cap->ps, &cap->stop_req, want_cursor,
                                           cap->display_id, skip_token);
@@ -2078,19 +2340,46 @@ static void *portal_capture_main(void *arg) {
 
 static int portal_ensure_headless(int width, int height, int fps, float scale,
                                   char *out_name, size_t out_cap) {
-    (void)width;
-    (void)height;
     (void)fps;
     (void)scale;
-    (void)out_name;
-    (void)out_cap;
-    fprintf(stderr, "[portal] virtual displays are not supported by the ScreenCast portal\n");
-    return -1;
+    if (!out_name || out_cap == 0) {
+        return -1;
+    }
+    pthread_mutex_lock(&g_keeper_mu);
+    int rc = keeper_ensure_locked(width, height);
+    if (rc == 0) {
+        snprintf(out_name, out_cap, "%s", g_keeper_output);
+    }
+    pthread_mutex_unlock(&g_keeper_mu);
+    if (rc == 0) {
+        portal_wake_displays();
+    }
+    return rc;
 }
 
 static int portal_remove_headless(const char *name) {
-    (void)name;
-    return -1;
+    pthread_mutex_lock(&g_keeper_mu);
+    if (!g_keeper_active) {
+        pthread_mutex_unlock(&g_keeper_mu);
+        return -1;
+    }
+    if (name && name[0] && strcmp(name, g_keeper_output) != 0 &&
+        strcmp(name, "virtual") != 0 && strcmp(name, "TAILREMOTE") != 0) {
+        pthread_mutex_unlock(&g_keeper_mu);
+        return -1;
+    }
+    char gone[64];
+    snprintf(gone, sizeof(gone), "%s", g_keeper_output);
+    portal_close(&g_keeper_ps);
+    g_keeper_active    = false;
+    g_keeper_output[0] = '\0';
+    g_keeper_node      = 0;
+    g_keeper_w         = 0;
+    g_keeper_h         = 0;
+    keeper_invalidate_disp_cache();
+    pthread_mutex_unlock(&g_keeper_mu);
+    fprintf(stderr, "[portal] virtual display %s removed\n", gone);
+    return 0;
 }
 
 static tr_capture_t *portal_create(const char *display_id, int target_fps,
@@ -2142,6 +2431,10 @@ static int portal_start_capture(tr_capture_t *cap) {
     atomic_store(&cap->restart_req, false);
     atomic_store(&cap->restore_token_skip_once, false);
     portal_slots_reset(cap);
+
+    /* Power outputs back on if idle/DPMS turned them off, so the first
+     * frames are not black. */
+    portal_wake_displays();
 
     /* The portal dialog is answered on the capture thread; blocking here would
      * freeze the host API while the user picks a screen. */
