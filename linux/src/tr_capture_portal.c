@@ -1724,6 +1724,15 @@ static void portal_identify_stream(tr_capture_t *cap) {
     }
 }
 
+/* True when a restore token silently streamed a different output than the
+ * requested one: the cached token demonstrably does not restore the
+ * requested display (stale or mis-minted), so it must not be trusted again. */
+static bool portal_stream_wrong_output(tr_capture_t *cap) {
+    return cap->ps.restore_token_sent && cap->display_id[0] != '\0' &&
+           cap->actual_display_id[0] != '\0' &&
+           strcmp(cap->actual_display_id, cap->display_id) != 0;
+}
+
 static int portal_begin_stream(tr_capture_t *cap, bool want_cursor) {
     bool skip_token = atomic_exchange(&cap->restore_token_skip_once, false);
     int  rc         = portal_open_session(&cap->ps, &cap->stop_req, want_cursor,
@@ -1745,6 +1754,29 @@ static int portal_begin_stream(tr_capture_t *cap, bool want_cursor) {
         return rc;
     }
     portal_identify_stream(cap);
+    if (portal_stream_wrong_output(cap)) {
+        /* The token cached for the requested display streamed a different
+         * output. Discard it (otherwise every later request for that
+         * display silently reuses the bad token) and retry tokenless so
+         * the user picks the requested output in the dialog once; the
+         * retry sends no token, so a dialog pick that still differs is
+         * accepted as-is instead of looping. */
+        char stale_token[512];
+        snprintf(stale_token, sizeof(stale_token), "%s", cap->ps.restore_token);
+        fprintf(stderr,
+                "[portal] token cached for %s streams %s; discarding it and "
+                "re-prompting for %s\n",
+                cap->display_id, cap->actual_display_id, cap->display_id);
+        discard_restore_token(stale_token, cap->display_id);
+        portal_close(&cap->ps);
+        cap->session_open = false;
+        rc = portal_open_session(&cap->ps, &cap->stop_req, want_cursor,
+                                 cap->display_id, true);
+        if (rc != 0) {
+            return rc;
+        }
+        portal_identify_stream(cap);
+    }
     rc = portal_pw_start(cap);
     if (rc != 0) {
         portal_close(&cap->ps);
