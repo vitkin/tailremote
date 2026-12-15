@@ -152,6 +152,20 @@ Consequence: capture must be rewritten as a ScreenCast-portal + PipeWire backend
   dialog picks that still differ are accepted (no retry loop).
   Pacstall `2.1.0+kde2-pacstall1` installed, `dpkg -V` clean, service
   restarted. Live re-verification pending.
+- **Input follows actually streamed display (2026-12-15, tag
+  `v2.1.0+kde3`)**: live test on kde2 showed control on the wrong display
+  — DP-3 requested, DP-5 streamed after the re-prompt, but input stayed
+  targeted at requested DP-3 (`[portal-input] abs-pointer target=DP-3`)
+  because the host only called `tr_input_set_output()` with the
+  requested display at switch time. Fix in `host/tr_host_media.c`
+  (`on_capture_frame`, under `media_mu`): whenever
+  `tr_capture_actual_display_id()` changes, sync input via
+  `tr_input_set_output(input, actual)` (tracked in new
+  `s->input_display_id`). Covers first frame, switches, cursor-toggle
+  restarts, and dialog-pick mismatches; hypr backend reports
+  actual == requested so is unaffected. Pacstall
+  `2.1.0+kde3-pacstall1` installed, `dpkg -V` clean, service restarted
+  on kde3. Live re-verification pending.
 - Not yet done: virtual displays (host-model change), DPMS wake.
 
 ## Architecture
