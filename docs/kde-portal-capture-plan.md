@@ -1,6 +1,6 @@
 # KDE Plasma capture backend plan
 
-Status: Phase 0+1+2+3 implemented and verified on Kubuntu 26.04 (2026-12-14); display switching via per-display portal restore tokens verified (tag `v2.0.0+kde6`); portal input region targeting fix verified live (tag `v2.0.0+kde7`).
+Status: Phase 0+1+2+3 implemented and verified on Kubuntu 26.04 (2026-12-14); display switching via per-display portal restore tokens verified (tag `v2.0.0+kde6`); portal input region targeting fix verified live (tag `v2.0.0+kde7`); upstream `main` (v2.1.0+) merged into the fork (tag `v2.1.0+kde1`, merge `f22f3f7`) — KDE live re-verification pending.
 Target: Kubuntu 26.04, KDE Plasma 6.6 Wayland, xdg-desktop-portal 1.21, PipeWire 1.6.
 
 ## Verified on the target system
@@ -121,6 +121,24 @@ Consequence: capture must be rewritten as a ScreenCast-portal + PipeWire backend
   (or a WARNING if no region contains the target). Verified live
   (2026-12-15): pointer and keyboard follow the selected display
   across viewer switches (DP-5 ↔ eDP-1).
+- **Upstream merge (2026-12-15, tag `v2.1.0+kde1`, merge `f22f3f7`)**:
+  merged `github.LewisOrton/main` (84 commits, through v2.1.0 + 3) into
+  `kubuntu` instead of rebasing (replay would have orphaned the published
+  v2.0.0+kde1..kde7 tags). Upstream restructured `linux/src/` into
+  `capture/`, `host/`, `encoder/`, `panel/`, `tailhttp/`, `transfer/`,
+  `wol/`; KDE adaptations re-applied minimally on the new layout: upstream
+  capture publics renamed to `hypr_capture_*` (+ `hypr_capture_actual_display_id`,
+  `tr_capture_backend_hypr` vtable), upstream input publics renamed to
+  `hypr_input_*` (`tr_input_backend_hypr` vtable; upstream `struct tr_input`
+  kept in the backend TU, dispatcher keeps its opaque wrapper), host hunks
+  (`displayId`/`actualDisplay`, `requestedDisplay`/`actualDisplay`, non-VA-API
+  DMA-BUF guard in `tr_host_create_capture()`) ported into
+  `host/tr_host_status.c` / `tr_host_sessions.c` / `tr_host_media.c`.
+  Build `-Werror` clean, `ctest` 7/7, `tailremote status` still reports
+  `backend=portal` for capture+input, pacstall `2.1.0+kde1-pacstall1`
+  installed (`dpkg -V` clean; pacstall build's `ctest` also 7/7).
+  KDE live re-test (portal capture + input targeting on the merged tree)
+  still pending.
 - Not yet done: virtual displays (host-model change), DPMS wake.
 
 ## Architecture
