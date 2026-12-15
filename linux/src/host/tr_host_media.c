@@ -50,6 +50,21 @@ static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
     if (!atomic_load(&s->connected) || atomic_load(&s->tearing_down)) return;
 
     pthread_mutex_lock(&s->media_mu);
+
+    /* Input must target the output actually being streamed, which on the
+     * portal backend can differ from the requested display (the restore
+     * token or the user's dialog pick wins). Sync once per actual-display
+     * change; the hypr backend always reports the requested display, so
+     * this never fires spuriously there. */
+    if (s->cap && s->input) {
+        char actual[64] = {0};
+        tr_capture_actual_display_id(s->cap, actual, sizeof(actual));
+        if (actual[0] && strcmp(actual, s->input_display_id) != 0) {
+            tr_input_set_output(s->input, actual);
+            snprintf(s->input_display_id, sizeof(s->input_display_id), "%s", actual);
+        }
+    }
+
     int cur_fps = s->fps > 0 ? s->fps : 60;
     uint32_t enc_w = frame->width;
     uint32_t enc_h = frame->height;

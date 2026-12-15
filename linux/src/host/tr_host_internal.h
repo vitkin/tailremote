@@ -39,6 +39,7 @@ typedef struct tr_session {
     char id[40];
     char owner[64];
     char display_id[64];
+    char input_display_id[64]; /* display input currently targets (synced to actual streamed output) */
     char host_ip[64];
     bool direct;
     int fps;
