@@ -139,6 +139,19 @@ Consequence: capture must be rewritten as a ScreenCast-portal + PipeWire backend
   installed (`dpkg -V` clean; pacstall build's `ctest` also 7/7).
   KDE live re-test (portal capture + input targeting on the merged tree)
   still pending.
+- **Wrong-output restore token self-heal (2026-12-15, tag
+  `v2.1.0+kde2`)**: first live test on the merged tree showed only eDP-1
+  being shared regardless of the selected display. Diagnosis: portal code
+  was byte-identical to kde7; the on-disk token cached for DP-3 (minted
+  2026-12-14) silently streamed eDP-1 (`[portal] WARNING: stream is eDP-1
+  ... but display DP-3 was requested`), and nothing ever invalidated it,
+  so every DP-3/DP-5 request reused a bad token forever. Fix in
+  `portal_begin_stream`: when a token-sent stream identifies as a
+  different output than requested, discard the requested display's cached
+  token and retry tokenless (one dialog pick, then correctly cached);
+  dialog picks that still differ are accepted (no retry loop).
+  Pacstall `2.1.0+kde2-pacstall1` installed, `dpkg -V` clean, service
+  restarted. Live re-verification pending.
 - Not yet done: virtual displays (host-model change), DPMS wake.
 
 ## Architecture
