@@ -1,6 +1,6 @@
 # KDE Plasma capture backend plan
 
-Status: Phase 0+1+2+3 implemented and verified on Kubuntu 26.04 (2026-12-14); display switching via per-display portal restore tokens verified (tag `v2.0.0+kde6`); portal input region targeting fix shipped (tag `v2.0.0+kde7`, live pointer verification pending).
+Status: Phase 0+1+2+3 implemented and verified on Kubuntu 26.04 (2026-12-14); display switching via per-display portal restore tokens verified (tag `v2.0.0+kde6`); portal input region targeting fix verified live (tag `v2.0.0+kde7`).
 Target: Kubuntu 26.04, KDE Plasma 6.6 Wayland, xdg-desktop-portal 1.21, PipeWire 1.6.
 
 ## Verified on the target system
@@ -118,8 +118,9 @@ Consequence: capture must be rewritten as a ScreenCast-portal + PipeWire backend
   output rect, mapping normalized coordinates directly onto that output
   (`tr_input_set_output` already reset the target on display switch).
   All device regions are logged at resume, plus a one-line mapping log
-  (or a WARNING if no region contains the target) on the first move
-  after a switch. Live verification with the user pending.
+  (or a WARNING if no region contains the target). Verified live
+  (2026-12-15): pointer and keyboard follow the selected display
+  across viewer switches (DP-5 ↔ eDP-1).
 - Not yet done: virtual displays (host-model change), DPMS wake.
 
 ## Architecture
