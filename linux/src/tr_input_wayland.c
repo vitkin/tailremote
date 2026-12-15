@@ -600,6 +600,7 @@ const tr_input_backend_t tr_input_backend_hypr = {
     .mouse_button   = (void (*)(void *, uint32_t, bool))hypr_input_mouse_button,
     .mouse_wheel    = (void (*)(void *, double, double))hypr_input_mouse_wheel,
     .key            = (void (*)(void *, const char *, bool, uint8_t))hypr_input_key,
+    .text           = (void (*)(void *, const char *))hypr_input_text,
     .release_all    = (void (*)(void *))hypr_input_release_all,
     .set_idle_inhibit = (void (*)(void *, bool))hypr_input_set_idle_inhibit,
 };

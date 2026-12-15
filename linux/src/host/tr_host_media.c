@@ -241,6 +241,12 @@ static void handle_json_input(tr_session_t *s, const char *data, size_t len) {
         if (code[0]) {
             tr_input_key(in, code, strcmp(action, "down") == 0, mods);
         }
+    } else if (strcmp(type, "text") == 0 && in) {
+        /* Soft-keyboard/IME text (e.g. Gboard): no per-key DOM events. */
+        const char *text = tr_jv_str(tr_jv_get(root, "text"), "");
+        if (text[0]) {
+            tr_input_text(in, text);
+        }
     }
     tr_json_free(root);
 }

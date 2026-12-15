@@ -19,6 +19,7 @@ typedef struct {
     void (*mouse_button)(void *impl, uint32_t button_index, bool down);
     void (*mouse_wheel)(void *impl, double dx, double dy);
     void (*key)(void *impl, const char *dom_code, bool down, uint8_t mods);
+    void (*text)(void *impl, const char *text); /* may be NULL */
     void (*release_all)(void *impl);
     void (*set_idle_inhibit)(void *impl, bool active);
 } tr_input_backend_t;

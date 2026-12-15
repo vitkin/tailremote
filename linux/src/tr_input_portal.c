@@ -20,6 +20,7 @@
 #include "tr_input.h"
 #include "tr_input_backend.h"
 #include "tr_input_keys.h"
+#include "tr_input_textmap.h"
 #include "xdg-output-unstable-v1-client-protocol.h"
 
 #include <errno.h>
@@ -1370,6 +1371,54 @@ static void portal_input_key(struct tr_input_portal *in, const char *dom_code,
     pthread_mutex_unlock(&in->lock);
 }
 
+/* Soft-keyboard text ({type:"text"}): tap each character's evdev key,
+ * holding Shift temporarily for shifted symbols unless the user already
+ * holds it. Non-US-layout codepoints are skipped. */
+static void portal_input_text(struct tr_input_portal *in, const char *text) {
+    if (!in || !text || !text[0]) {
+        return;
+    }
+    pthread_mutex_lock(&in->lock);
+    if (in->ei && in->kbd_dev) {
+        int skipped = 0;
+        const char *p = text;
+        while (*p) {
+            int32_t cp = tr_text_utf8_next(&p);
+            if (cp < 0) {
+                skipped++;
+                continue;
+            }
+            bool shift = false;
+            uint32_t kc = tr_text_char_to_evdev((uint32_t)cp, &shift);
+            if (kc == 0) {
+                skipped++;
+                continue;
+            }
+            bool temp_shift =
+                shift && !tr_keys_bitset_get(in->pressed_keys, TR_KEY_LEFTSHIFT) &&
+                !tr_keys_bitset_get(in->pressed_keys, TR_KEY_RIGHTSHIFT);
+            if (temp_shift) {
+                tr_keys_bitset_set(in->pressed_keys, TR_KEY_LEFTSHIFT, true);
+                ei_device_keyboard_key(in->kbd_dev, TR_KEY_LEFTSHIFT, true);
+            }
+            ei_device_keyboard_key(in->kbd_dev, kc, true);
+            ei_device_keyboard_key(in->kbd_dev, kc, false);
+            if (temp_shift) {
+                tr_keys_bitset_set(in->pressed_keys, TR_KEY_LEFTSHIFT, false);
+                ei_device_keyboard_key(in->kbd_dev, TR_KEY_LEFTSHIFT, false);
+            }
+            ei_device_frame(in->kbd_dev, ei_now(in->ei));
+        }
+        if (skipped > 0) {
+            fprintf(stderr,
+                    "[portal-input] skipped %d unsupported character(s) in text input "
+                    "(US layout only)\n",
+                    skipped);
+        }
+    }
+    pthread_mutex_unlock(&in->lock);
+}
+
 static void portal_input_release_all(struct tr_input_portal *in) {
     if (!in) {
         return;
@@ -1432,6 +1481,7 @@ const tr_input_backend_t tr_input_backend_portal = {
     .mouse_button = (void (*)(void *, uint32_t, bool))portal_input_mouse_button,
     .mouse_wheel = (void (*)(void *, double, double))portal_input_mouse_wheel,
     .key = (void (*)(void *, const char *, bool, uint8_t))portal_input_key,
+    .text = (void (*)(void *, const char *))portal_input_text,
     .release_all = (void (*)(void *))portal_input_release_all,
     .set_idle_inhibit = (void (*)(void *, bool))portal_input_set_idle_inhibit,
 };

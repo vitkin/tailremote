@@ -125,6 +125,12 @@ void tr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods)
     }
 }
 
+void tr_input_text(tr_input_t *in, const char *text) {
+    if (in && in->impl && in->backend->text) {
+        in->backend->text(in->impl, text);
+    }
+}
+
 void tr_input_release_all(tr_input_t *in) {
     if (in && in->impl) {
         in->backend->release_all(in->impl);

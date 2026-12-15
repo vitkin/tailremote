@@ -101,5 +101,6 @@ void hypr_input_mouse_move(tr_input_t *in, double norm_x, double norm_y);
 void hypr_input_mouse_button(tr_input_t *in, uint32_t button_index, bool down);
 void hypr_input_mouse_wheel(tr_input_t *in, double dx, double dy);
 void hypr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods);
+void hypr_input_text(tr_input_t *in, const char *text);
 void hypr_input_release_all(tr_input_t *in);
 void hypr_input_set_idle_inhibit(tr_input_t *in, bool active);

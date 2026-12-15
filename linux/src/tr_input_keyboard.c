@@ -1,4 +1,5 @@
 #include "tr_input_keymap.h"
+#include "tr_input_textmap.h"
 #include "tr_input_wayland_internal.h"
 
 bool tr_input_key_bitset_get(const uint64_t bits[4], uint32_t keycode) {
@@ -249,6 +250,50 @@ void hypr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mod
                                               in->mods_locked, 0u);
         }
 
+        wl_display_flush(in->display);
+    }
+    pthread_mutex_unlock(&in->lock);
+}
+
+/* Soft-keyboard text ({type:"text"}): tap each character's evdev key on
+ * the embedded US keymap, adding Shift to the depressed modifiers for
+ * shifted symbols and restoring them afterwards. */
+void hypr_input_text(tr_input_t *in, const char *text) {
+    if (!in || !text || !text[0]) {
+        return;
+    }
+    pthread_mutex_lock(&in->lock);
+    if (in->vkbd && in->display) {
+        const char *p = text;
+        while (*p) {
+            int32_t cp = tr_text_utf8_next(&p);
+            if (cp < 0) {
+                continue;
+            }
+            bool shift = false;
+            uint32_t kc = tr_text_char_to_evdev((uint32_t)cp, &shift);
+            if (kc == 0) {
+                continue;
+            }
+            const uint32_t ts = tr_input_now_ms();
+            const uint32_t before = in->mods_depressed;
+            const bool temp_shift =
+                shift && !(before & TR_XKB_MOD_SHIFT);
+            if (temp_shift) {
+                in->mods_depressed = before | TR_XKB_MOD_SHIFT;
+                zwp_virtual_keyboard_v1_modifiers(in->vkbd, in->mods_depressed,
+                                                  0u, in->mods_locked, 0u);
+            }
+            zwp_virtual_keyboard_v1_key(in->vkbd, ts, kc,
+                                        WL_KEYBOARD_KEY_STATE_PRESSED);
+            zwp_virtual_keyboard_v1_key(in->vkbd, ts, kc,
+                                        WL_KEYBOARD_KEY_STATE_RELEASED);
+            if (temp_shift) {
+                in->mods_depressed = before;
+                zwp_virtual_keyboard_v1_modifiers(in->vkbd, in->mods_depressed,
+                                                  0u, in->mods_locked, 0u);
+            }
+        }
         wl_display_flush(in->display);
     }
     pthread_mutex_unlock(&in->lock);
