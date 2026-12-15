@@ -1,6 +1,6 @@
 # KDE Plasma capture backend plan
 
-Status: Phase 0+1+2+3 implemented and verified on Kubuntu 26.04 (2026-12-14); display switching via per-display portal restore tokens verified (tag `v2.0.0+kde6`); portal input region targeting fix verified live (tag `v2.0.0+kde7`); upstream `main` (v2.1.0+) merged (tag `v2.1.0+kde1`, merge `f22f3f7`) with wrong-output token self-heal (`v2.1.0+kde2`), input-follows-actual-display (`v2.1.0+kde3`) and dialog re-prompt (`v2.1.0+kde4`) — all live-verified 2026-12-15; virtual displays via a long-lived portal keeper session + DPMS wake (`v2.1.0+kde5`) live-verified 2026-12-15; soft-keyboard text input (`v2.1.0+kde6`) live-verified 2026-12-15.
+Status: Phase 0+1+2+3 implemented and verified on Kubuntu 26.04 (2026-12-14); display switching via per-display portal restore tokens verified (tag `v2.0.0+kde6`); portal input region targeting fix verified live (tag `v2.0.0+kde7`); upstream `main` (v2.1.0+) merged (tag `v2.1.0+kde1`, merge `f22f3f7`) with wrong-output token self-heal (`v2.1.0+kde2`), input-follows-actual-display (`v2.1.0+kde3`) and dialog re-prompt (`v2.1.0+kde4`) — all live-verified 2026-12-15; virtual displays via a long-lived portal keeper session + DPMS wake (`v2.1.0+kde5`) live-verified 2026-12-15; soft-keyboard text input (`v2.1.0+kde6`) live-verified 2026-12-15; receiver-keymap-driven text (`v2.1.0+kde7`) live-verified 2026-12-15.
 Target: Kubuntu 26.04, KDE Plasma 6.6 Wayland, xdg-desktop-portal 1.21, PipeWire 1.6.
 
 ## Verified on the target system
@@ -224,6 +224,23 @@ Consequence: capture must be rewritten as a ScreenCast-portal + PipeWire backend
   **Live-verified 2026-12-15**: harness typed through the portal EIS
   path into Kate — `Hello, Gboard! Zig-Zag? 42 (ok) [yes] #tag $5 100%
   a/b "q" ~x` landed byte-exact (all shifted symbols correct).
+- Receiver-keymap text input (`v2.1.0+kde7`, commit `f9d3e6b`): KWin
+  attaches its session XKB keymap to the EIS keyboard device
+  (`ei_device_keyboard_get_keymap()`, probed 2026-12-15: type XKB, 42,333
+  bytes). The portal backend now indexes that keymap into typable taps —
+  (evdev keycode, Shift/Mod3/Mod5 mask) per UTF-8 text via
+  `xkb_keymap_key_get_mods_for_level`, modifier keys located by simulating
+  presses, and dead-key compositions found by simulating dead+base taps in
+  a fresh `xkb_state` — and replays them, so text follows the host session
+  layout. When no receiver keymap is available it falls back to the kde6
+  US table; characters absent from the layout at every level are skipped
+  with a journal note. Needs `libxkbcommon-dev` at build (pacscript
+  makedepends; runtime `libxkbcommon0`). Hyprland backend unchanged (its
+  uploaded keymap is our own US map, exact by construction).
+  **Live-verified 2026-12-15**: portal harness typed into Kate including
+  `é` (direct level entry in the host keymap) — byte-exact; journal:
+  `loaded receiver keymap for text input: 142 taps (0 dead-key
+  compositions)`.
 
 ## Architecture
 
