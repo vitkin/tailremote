@@ -1,6 +1,6 @@
 # KDE Plasma capture backend plan
 
-Status: Phase 0+1+2+3 implemented and verified on Kubuntu 26.04 (2026-12-14); display switching via per-display portal restore tokens verified (tag `v2.0.0+kde6`); portal input region targeting fix verified live (tag `v2.0.0+kde7`); upstream `main` (v2.1.0+) merged (tag `v2.1.0+kde1`, merge `f22f3f7`) with wrong-output token self-heal (`v2.1.0+kde2`), input-follows-actual-display (`v2.1.0+kde3`) and dialog re-prompt (`v2.1.0+kde4`) — all live-verified 2026-12-15; virtual displays via a long-lived portal keeper session + DPMS wake (`v2.1.0+kde5`) live-verified 2026-12-15.
+Status: Phase 0+1+2+3 implemented and verified on Kubuntu 26.04 (2026-12-14); display switching via per-display portal restore tokens verified (tag `v2.0.0+kde6`); portal input region targeting fix verified live (tag `v2.0.0+kde7`); upstream `main` (v2.1.0+) merged (tag `v2.1.0+kde1`, merge `f22f3f7`) with wrong-output token self-heal (`v2.1.0+kde2`), input-follows-actual-display (`v2.1.0+kde3`) and dialog re-prompt (`v2.1.0+kde4`) — all live-verified 2026-12-15; virtual displays via a long-lived portal keeper session + DPMS wake (`v2.1.0+kde5`) live-verified 2026-12-15; soft-keyboard text input (`v2.1.0+kde6`) live-verified 2026-12-15.
 Target: Kubuntu 26.04, KDE Plasma 6.6 Wayland, xdg-desktop-portal 1.21, PipeWire 1.6.
 
 ## Verified on the target system
@@ -212,6 +212,18 @@ Consequence: capture must be rewritten as a ScreenCast-portal + PipeWire backend
   (stream + EIS input) still deserves a manual check; input targeting
   reuses the kde3 actual-display sync because the keeper output is a
   real `wl_output` rect.
+- Soft-keyboard text input (`v2.1.0+kde6`, commit `c228e03`): Chrome on
+  Android + Gboard composes text client-side and sends `{type:"text"}`
+  chunks (web/input-touch.js) — the host used to drop them because the
+  input API had no text concept. Added `tr_input_text()` with a backend
+  `text` slot in both backends: UTF-8 is decoded (`tr_input_textmap.h`)
+  and each codepoint tapped as evdev key(s) on the US layout, holding
+  Shift temporarily for shifted symbols (portal: real ShiftLeft key
+  events around the tap unless already held; hypr: depressed-modifier
+  override). Non-US-layout characters are skipped with a journal note.
+  **Live-verified 2026-12-15**: harness typed through the portal EIS
+  path into Kate — `Hello, Gboard! Zig-Zag? 42 (ok) [yes] #tag $5 100%
+  a/b "q" ~x` landed byte-exact (all shifted symbols correct).
 
 ## Architecture
 
