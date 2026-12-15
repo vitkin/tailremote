@@ -1,5 +1,6 @@
 #include "tailrtc_internal.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -9,8 +10,12 @@
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
 #endif
 #else
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/time.h>
+#if !defined(__APPLE__)
+#include <sys/random.h>
+#endif
 #endif
 
 #if defined(_WIN32)
@@ -91,17 +96,6 @@ uint64_t tailrtc_now_unix_us(void)
     return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
 }
 #endif
-
-int tailrtc_random_bytes(uint8_t *out, size_t len)
-{
-#if defined(_WIN32)
-    return tailrtc_cng_random(NULL, out, len) == 0 ? 0 : -1;
-#elif defined(__APPLE__)
-    return tailrtc_apple_random(NULL, out, len) == 0 ? 0 : -1;
-#else
-    return tailrtc_linux_random(NULL, out, len) == 0 ? 0 : -1;
-#endif
-}
 
 static int random_alnum(char *out, size_t count)
 {

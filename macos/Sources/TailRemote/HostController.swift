@@ -15,6 +15,11 @@ final class HostController {
     let displays = PlatformDisplays()
     let transfer = PlatformTransfer()
     let dropProbe = DropTargetProbe()
+    var nativeFileDrag = NativeFileDrag()
+    lazy var pasteAtAction: @MainActor (_ normX: Double, _ normY: Double, _ displayID: CGDirectDisplayID) async -> Bool = { [weak self] normX, normY, displayID in
+        guard let self else { return false }
+        return await self.dropProbe.pasteAt(normX: normX, normY: normY, displayID: displayID)
+    }
     private var deviceName: String { Host.current().localizedName ?? "Mac" }
     var access: TSAccess?
     var networkError: String?
@@ -390,14 +395,29 @@ final class HostController {
                     try transfer.setClipboardContent(text: text, html: html)
                     response = [:] as [String: String]
                 } else if let files = payload["files"] as? [String] {
-                    try transfer.setClipboardFiles(files)
                     if payload["paste"] as? Bool == true,
                        let normX = JSONObject.double(payload, "x"),
                        let normY = JSONObject.double(payload, "y"),
                        normX.isFinite, normY.isFinite {
+                        let resolved = try transfer.resolveClipboardFiles(files)
                         let displayID = (payload["display"] as? String).flatMap { displays.resolve($0) } ?? CGMainDisplayID()
-                        response = ["pasted": await dropProbe.pasteAt(normX: normX, normY: normY, displayID: displayID)]
+                        let result = await nativeFileDrag.performDropWithFallback(
+                            urls: resolved.map(\.url),
+                            at: normX,
+                            normY: normY,
+                            displayID: displayID
+                        ) { [weak self] in
+                            guard let self else { return false }
+                            self.transfer.writeClipboardFiles(resolved)
+                            return await self.pasteAtAction(normX, normY, displayID)
+                        }
+                        if result.pending {
+                            response = ["pasted": false, "dropped": false, "pending": true]
+                        } else {
+                            response = ["pasted": result.pasted, "dropped": result.dropped]
+                        }
                     } else {
+                        try transfer.setClipboardFiles(files)
                         response = [:] as [String: String]
                     }
                 } else {

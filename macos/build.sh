@@ -45,21 +45,22 @@ if [[ "$configuration" == "release" ]]; then
         build_flags+=(-Xswiftc -Xfrontend -Xswiftc -sil-inline-caller-benefit-reduction-factor -Xswiftc -Xfrontend -Xswiftc 4)
     fi
     swift_llvm_help="$(swiftc -frontend -Xllvm -help-hidden -parse-stdlib -c - </dev/null 2>&1 || true)"
-    if grep -Eq -- '(^|[[:space:]])-{1,2}enable-machine-outliner=' <<< "$swift_llvm_help"; then
-        build_flags+=(-Xswiftc -Xllvm -Xswiftc -enable-machine-outliner=never)
+    if grep -Eq -- '(^|[[:space:]])-{1,2}enable-machine-outliner=' <<< "$swift_llvm_help" \
+        && grep -Eq -- '(^|[[:space:]])-{1,2}outliner-benefit-threshold=' <<< "$swift_llvm_help"; then
+        build_flags+=(-Xswiftc -Xllvm -Xswiftc -enable-machine-outliner=always -Xswiftc -Xllvm -Xswiftc -outliner-benefit-threshold=128)
     fi
     ld_probe_dir=$(mktemp -d)
     if printf 'int main(void){return 0;}\n' > "$ld_probe_dir/p.c" \
         && xcrun clang -arch "$arch" -flto=thin -c "$ld_probe_dir/p.c" -o "$ld_probe_dir/p.o" 2>/dev/null; then
-        if xcrun clang -arch "$arch" -mllvm -enable-machine-outliner=never -c "$ld_probe_dir/p.c" -o "$ld_probe_dir/p_c.o" 2>/dev/null; then
-            build_flags+=(-Xcc -mllvm -Xcc -enable-machine-outliner=never)
+        if xcrun clang -arch "$arch" -mllvm -enable-machine-outliner=always -mllvm -outliner-benefit-threshold=128 -c "$ld_probe_dir/p.c" -o "$ld_probe_dir/p_c.o" 2>/dev/null; then
+            build_flags+=(-Xcc -mllvm -Xcc -enable-machine-outliner=always -Xcc -mllvm -Xcc -outliner-benefit-threshold=128)
         fi
         for ld_flag in -objc_relative_method_lists -no_eh_labels; do
             if xcrun clang -arch "$arch" -flto=thin -Wl,"$ld_flag" "$ld_probe_dir/p.o" -o "$ld_probe_dir/p" 2>/dev/null; then
                 build_flags+=(-Xlinker "$ld_flag")
             fi
         done
-        for mllvm_flag in -enable-machine-outliner=never -inline-threshold=5; do
+        for mllvm_flag in -enable-machine-outliner=always -outliner-benefit-threshold=128 -inline-threshold=5; do
             if xcrun clang -arch "$arch" -flto=thin -Wl,-mllvm,"$mllvm_flag" "$ld_probe_dir/p.o" -o "$ld_probe_dir/p" 2>/dev/null; then
                 build_flags+=(-Xlinker -mllvm -Xlinker "$mllvm_flag")
             fi

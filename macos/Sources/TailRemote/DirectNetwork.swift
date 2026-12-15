@@ -75,7 +75,7 @@ enum DirectNetwork {
                               &hostBuffer, socklen_t(hostBuffer.count),
                               nil, 0, NI_NUMERICHOST) == 0 else { continue }
             let ip = String(cString: hostBuffer)
-            guard !ip.hasPrefix("127."), !ip.hasPrefix("169.254."), !seen.contains(ip) else { continue }
+            guard !isExcludedIPv4(ip), !seen.contains(ip) else { continue }
             seen.append(ip)
 
             let name = String(cString: current.pointee.ifa_name)
@@ -123,6 +123,13 @@ enum DirectNetwork {
 
     static func baseURL(ip: String, port: UInt16) -> String {
         "http://\(ip):\(port)"
+    }
+
+    static func isExcludedIPv4(_ ip: String) -> Bool {
+        ip.hasPrefix("127.") ||
+        ip.hasPrefix("169.254.") ||
+        ip.hasPrefix("198.18.") ||
+        ip.hasPrefix("198.19.")
     }
 
     static func stripPort(_ authority: String) -> String {

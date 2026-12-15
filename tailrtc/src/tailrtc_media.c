@@ -87,13 +87,13 @@ static void compute_pacer_params(const tailrtc_t *rtc,
             max_burst_bytes = floor_bytes;
         }
     } else if (!rtc->bwe.had_overuse) {
-        double clean_floor = (rtc->io_rtt_ms < 15.0) ? 262144.0 : 24576.0;
+        double clean_floor = (rtc->io_rtt_ms < 15.0) ? 262144.0 : 8192.0;
         max_burst_bytes = (pacing_bps / 8.0) * 0.040;
         if (max_burst_bytes < clean_floor) {
             max_burst_bytes = clean_floor;
         }
-        if (rtc->io_rtt_ms >= 15.0 && max_burst_bytes > 32768.0) {
-            max_burst_bytes = 32768.0;
+        if (rtc->io_rtt_ms >= 15.0 && max_burst_bytes > 12288.0) {
+            max_burst_bytes = 12288.0;
         }
     } else {
         double floor_bytes = (target_bps / 8.0) * 0.060;
@@ -103,6 +103,39 @@ static void compute_pacer_params(const tailrtc_t *rtc,
         if (max_burst_bytes < floor_bytes) {
             max_burst_bytes = floor_bytes;
         }
+        if (rtc->io_rtt_ms >= 15.0 && max_burst_bytes > 12288.0) {
+            max_burst_bytes = 12288.0;
+        }
+    }
+    if (out_pacing_bps) {
+        *out_pacing_bps = pacing_bps;
+    }
+    if (out_max_burst_bytes) {
+        *out_max_burst_bytes = max_burst_bytes;
+    }
+}
+
+static void refill_pacer_tokens(tailrtc_t *rtc,
+                                double *out_pacing_bps,
+                                double *out_max_burst_bytes)
+{
+    double pacing_bps = 2500000.0;
+    double max_burst_bytes = 65536.0;
+    compute_pacer_params(rtc, &pacing_bps, &max_burst_bytes);
+    uint64_t now_us = tailrtc_now_us();
+    if (rtc->pacer_last_us == 0) {
+        rtc->pacer_last_us = now_us;
+        rtc->pacer_tokens_bytes = max_burst_bytes;
+    }
+    uint64_t dt_us = (now_us > rtc->pacer_last_us) ? (now_us - rtc->pacer_last_us) : 0ULL;
+    if (dt_us > 50000ULL) {
+        dt_us = 50000ULL;
+    }
+    rtc->pacer_last_us = now_us;
+
+    rtc->pacer_tokens_bytes += (pacing_bps / 8.0) * ((double)dt_us / 1e6);
+    if (rtc->pacer_tokens_bytes > max_burst_bytes) {
+        rtc->pacer_tokens_bytes = max_burst_bytes;
     }
     if (out_pacing_bps) {
         *out_pacing_bps = pacing_bps;
@@ -126,24 +159,45 @@ static void handle_nack_retransmissions(tailrtc_t *rtc,
     }
 
     double max_burst_bytes = 65536.0;
-    compute_pacer_params(rtc, NULL, &max_burst_bytes);
+    refill_pacer_tokens(rtc, NULL, &max_burst_bytes);
+
+    int congested = (rtc->bwe.bw_state == TAILRTC_BW_OVERUSE ||
+                     rtc->bwe.rate_state == 2 ||
+                     rtc->bwe.qdelay_ms >= 40.0);
+    double rtt_est = (rtc->io_rtt_ms > 0.0) ? rtc->io_rtt_ms : 20.0;
+    double qd_est = (rtc->bwe.qdelay_ms > 0.0) ? rtc->bwe.qdelay_ms : 0.0;
+    uint64_t rtx_cooldown_ms = (uint64_t)(rtt_est + 0.25 * qd_est + 5.0);
+    if (rtx_cooldown_ms < 25ULL) {
+        rtx_cooldown_ms = 25ULL;
+    } else if (rtx_cooldown_ms > 120ULL) {
+        rtx_cooldown_ms = 120ULL;
+    }
+    double rtx_burst = congested ? 16384.0 : 49152.0;
+    double rtx_min_tokens = -rtx_burst;
+    uint64_t rtx_max_pkts = congested ? 24u : 48u;
 
     uint64_t now_ms = tailrtc_now_ms();
     uint64_t rtx_pkts = 0;
     uint64_t rtx_bytes = 0;
+    int missing_from_history = 0;
     _Alignas(4) uint8_t rtx_buf[TAILRTC_SLAB_SLOT_SIZE];
 
     for (size_t i = 0; i < seq_count; i++) {
+        if (rtc->pacer_tokens_bytes <= rtx_min_tokens) {
+            break;
+        }
         uint16_t orig_seq = seqs[i];
         tailrtc_rtp_hist_entry_t *entry = &rtc->rtp_history[orig_seq & TAILRTC_HISTORY_MASK];
         if (!entry->valid || entry->seq != orig_seq) {
+            missing_from_history = 1;
             continue;
         }
         if (now_ms < entry->send_ms || (now_ms - entry->send_ms) > 2000ULL) {
+            missing_from_history = 1;
             continue;
         }
         if (entry->last_rtx_ms > 0 && now_ms >= entry->last_rtx_ms &&
-            (now_ms - entry->last_rtx_ms) < 20ULL) {
+            (now_ms - entry->last_rtx_ms) < rtx_cooldown_ms) {
             continue;
         }
 
@@ -183,15 +237,10 @@ static void handle_nack_retransmissions(tailrtc_t *rtc,
                 tailrtc_bwe_on_packet_sent(&rtc->bwe, cand_twcc_seq, (int64_t)tailrtc_now_us(), (uint16_t)sent, 1);
             }
             rtc->pacer_tokens_bytes -= (double)sent;
-            double rtx_floor = -max_burst_bytes * 0.25;
-            if (rtx_floor < -4096.0) rtx_floor = -4096.0;
-            if (rtc->pacer_tokens_bytes < rtx_floor) {
-                rtc->pacer_tokens_bytes = rtx_floor;
-            }
             entry->last_rtx_ms = now_ms;
             rtx_pkts++;
             rtx_bytes += (uint64_t)sent;
-            if (rtx_pkts >= 24u) {
+            if (rtx_pkts >= rtx_max_pkts) {
                 break;
             }
         }
@@ -204,6 +253,9 @@ static void handle_nack_retransmissions(tailrtc_t *rtc,
         rtc->packets_sent += rtx_pkts;
         rtc->bytes_sent += rtx_bytes;
         tailrtc_mutex_unlock(&rtc->stats_lock);
+    }
+    if (missing_from_history) {
+        tailrtc_fire_request_keyframe(rtc);
     }
 }
 
@@ -230,6 +282,10 @@ void tailrtc_handle_rtcp_packet(tailrtc_t *rtc, uint8_t *rx_buf, size_t len)
             if (ev.got_fir) rtc->fir_count++;
             if (ev.got_nack) rtc->nack_count++;
             tailrtc_mutex_unlock(&rtc->stats_lock);
+            if (ev.got_rr && ev.rtt_ms > 0.0) {
+                tailrtc_rtp_sender_update_playout_delay(&rtc->rtp_sender, ev.rtt_ms);
+                tailrtc_bwe_on_rtt(&rtc->bwe, ev.rtt_ms, (int64_t)tailrtc_now_us());
+            }
         }
         if (ev.got_nack && ev.nack_seq_count > 0) {
             handle_nack_retransmissions(rtc, ev.nack_seqs, ev.nack_seq_count);
@@ -388,7 +444,7 @@ int tailrtc_drain_tx_slab(tailrtc_t *rtc)
     /* Refill pacer token bucket. */
     double pacing_bps = 2500000.0;
     double max_burst_bytes = 65536.0;
-    compute_pacer_params(rtc, &pacing_bps, &max_burst_bytes);
+    refill_pacer_tokens(rtc, &pacing_bps, &max_burst_bytes);
     uint64_t now_us = tailrtc_now_us();
     int in_overuse = (rtc->bwe.bw_state == TAILRTC_BW_OVERUSE || rtc->bwe.rate_state == 2);
     int recovered = (!rtc->bwe.had_overuse ||
@@ -397,20 +453,6 @@ int tailrtc_drain_tx_slab(tailrtc_t *rtc)
     int clean_lan = (!in_overuse && rtc->io_rtt_ms < 15.0 &&
                      rtc->bwe.qdelay_ms < 15.0 && rtc->bwe.last_loss_rate < 0.02 &&
                      recovered);
-    if (rtc->pacer_last_us == 0) {
-        rtc->pacer_last_us = now_us;
-        rtc->pacer_tokens_bytes = max_burst_bytes;
-    }
-    uint64_t dt_us = (now_us > rtc->pacer_last_us) ? (now_us - rtc->pacer_last_us) : 0ULL;
-    if (dt_us > 50000ULL) {
-        dt_us = 50000ULL;
-    }
-    rtc->pacer_last_us = now_us;
-
-    rtc->pacer_tokens_bytes += (pacing_bps / 8.0) * ((double)dt_us / 1e6);
-    if (rtc->pacer_tokens_bytes > max_burst_bytes) {
-        rtc->pacer_tokens_bytes = max_burst_bytes;
-    }
 
     int backpressure = 0;
     int request_keyframe = 0;
@@ -419,24 +461,26 @@ int tailrtc_drain_tx_slab(tailrtc_t *rtc)
 
     while ((slot = tailrtc_slab_peek_slot(&rtc->tx_slab, &idx)) != NULL) {
         if (rtc->pacer_tokens_bytes < 0.0) {
-            uint64_t now_ms = tailrtc_now_ms();
-            const uint64_t stale_ms = 1000ULL;
-            if (now_ms > slot->enqueue_ms && (now_ms - slot->enqueue_ms) > stale_ms) {
-                uint64_t dropped = 0;
-                do {
-                    tailrtc_slab_release_read(&rtc->tx_slab, idx);
-                    rtc->has_protected_slot = 0;
-                    dropped++;
-                } while ((slot = tailrtc_slab_peek_slot(&rtc->tx_slab, &idx)) != NULL);
-                rtc->tx_mid_frame = 0;
-                rtc->pacer_tokens_bytes = max_burst_bytes;
-                atomic_fetch_add_explicit(&rtc->tx_slab.drops, dropped, memory_order_relaxed);
-                request_keyframe = 1;
-                break;
-            }
             if (rtc->tx_mid_frame &&
                 (slot->len < 12u || rtp_header_ts(slot->data) != rtc->tx_mid_frame_ts)) {
                 rtc->tx_mid_frame = 0;
+            }
+            if (!rtc->tx_mid_frame) {
+                uint64_t now_ms = tailrtc_now_ms();
+                const uint64_t stale_ms = in_overuse ? 120ULL : 180ULL;
+                if (now_ms > slot->enqueue_ms && (now_ms - slot->enqueue_ms) > stale_ms) {
+                    uint64_t dropped = 0;
+                    do {
+                        tailrtc_slab_release_read(&rtc->tx_slab, idx);
+                        rtc->has_protected_slot = 0;
+                        dropped++;
+                    } while ((slot = tailrtc_slab_peek_slot(&rtc->tx_slab, &idx)) != NULL);
+                    rtc->tx_mid_frame = 0;
+                    rtc->pacer_tokens_bytes = max_burst_bytes;
+                    atomic_fetch_add_explicit(&rtc->tx_slab.drops, dropped, memory_order_relaxed);
+                    request_keyframe = 1;
+                    break;
+                }
             }
             if (!(clean_lan && rtc->tx_mid_frame)) {
                 double deficit_bytes = -rtc->pacer_tokens_bytes;
@@ -591,179 +635,4 @@ int tailrtc_drain_tx_slab(tailrtc_t *rtc)
     }
 
     return backpressure;
-}
-
-int tailrtc_send_audio_packet(tailrtc_t *rtc,
-                              const uint8_t *opus_data,
-                              size_t len,
-                              uint32_t rtp_ts_48khz)
-{
-    if (!rtc || !opus_data || len == 0 || len > TAILRTC_AUDIO_SLOT_MAX - 32u) {
-        return -1;
-    }
-    if (!atomic_load_explicit(&rtc->connected, memory_order_acquire) ||
-        !atomic_load_explicit(&rtc->audio_enabled, memory_order_acquire)) {
-        return 0;
-    }
-
-    tailrtc_mutex_lock(&rtc->audio_lock);
-    uint32_t head = atomic_load_explicit(&rtc->audio_head, memory_order_relaxed);
-    uint32_t tail = atomic_load_explicit(&rtc->audio_tail, memory_order_acquire);
-    if ((head - tail) >= TAILRTC_AUDIO_RING_SLOTS) {
-        tailrtc_mutex_unlock(&rtc->audio_lock);
-        return -2;
-    }
-    tailrtc_audio_slot_t *slot = &rtc->audio_ring[head & TAILRTC_AUDIO_RING_MASK];
-    memcpy(slot->data, opus_data, len);
-    slot->len = (uint16_t)len;
-    slot->rtp_ts = rtp_ts_48khz;
-    atomic_store_explicit(&rtc->audio_head, head + 1u, memory_order_release);
-    tailrtc_mutex_unlock(&rtc->audio_lock);
-
-    tailrtc_wake_io_thread(rtc);
-    return 0;
-}
-
-typedef struct slab_emit_ctx_s {
-    tailrtc_t *rtc;
-    uint32_t cur_idx;
-    uint8_t hdr_len;
-    uint8_t twcc_offset;
-    uint64_t enqueue_ms;
-    uint64_t pkts_added;
-    int emit_failed;
-} slab_emit_ctx_t;
-
-static uint8_t *slab_acquire_cb(void *vctx, size_t *out_cap)
-{
-    slab_emit_ctx_t *ctx = (slab_emit_ctx_t *)vctx;
-    uint8_t *buf = tailrtc_slab_acquire_write(&ctx->rtc->tx_slab, &ctx->cur_idx);
-    if (!buf) {
-        ctx->emit_failed = 1;
-        *out_cap = 0;
-        return NULL;
-    }
-    *out_cap = TAILRTC_SLAB_SLOT_SIZE - 32u; /* leave headroom for SRTP auth tag */
-    return buf;
-}
-
-static int slab_commit_cb(void *vctx, size_t pkt_len)
-{
-    slab_emit_ctx_t *ctx = (slab_emit_ctx_t *)vctx;
-    if (pkt_len == 0 || pkt_len > TAILRTC_SLAB_SLOT_SIZE - 32u) {
-        ctx->emit_failed = 1;
-        return -1;
-    }
-
-    tailrtc_slab_commit_write_ex(
-        &ctx->rtc->tx_slab,
-        ctx->cur_idx,
-        (uint16_t)pkt_len,
-        ctx->hdr_len,
-        ctx->twcc_offset,
-        ctx->enqueue_ms);
-    ctx->pkts_added++;
-    if (ctx->pkts_added == 1u || (ctx->pkts_added & 31u) == 0u) {
-        tailrtc_wake_io_thread(ctx->rtc);
-    }
-    return 0;
-}
-
-int tailrtc_send_video_frame_ex(tailrtc_t *rtc, const tailrtc_video_frame_t *frame)
-{
-    if (!rtc || !frame || !frame->data || frame->len == 0) {
-        return -1;
-    }
-    if (!atomic_load_explicit(&rtc->connected, memory_order_acquire) ||
-        !atomic_load_explicit(&rtc->video_enabled, memory_order_acquire)) {
-        return 0;
-    }
-    if (!atomic_load_explicit(&rtc->srtp, memory_order_acquire)) {
-        return 0;
-    }
-
-    slab_emit_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.rtc = rtc;
-    ctx.enqueue_ms = tailrtc_now_ms();
-
-    tailrtc_mutex_lock(&rtc->send_lock);
-    ctx.hdr_len = (uint8_t)tailrtc_rtp_sender_header_len(&rtc->rtp_sender);
-    ctx.twcc_offset = tailrtc_rtp_sender_twcc_offset(&rtc->rtp_sender);
-
-    int pkts;
-    if (frame->codec == TAILRTC_CODEC_H265) {
-        pkts = tailrtc_h265_packetize_frame(
-            &rtc->rtp_sender,
-            frame->data, frame->len,
-            frame->is_avcc,
-            frame->rtp_timestamp_90khz,
-            frame->is_keyframe,
-            frame->vps, frame->vps_len,
-            frame->sps, frame->sps_len,
-            frame->pps, frame->pps_len,
-            slab_acquire_cb,
-            slab_commit_cb,
-            &ctx);
-    } else {
-        pkts = tailrtc_h264_packetize_frame(
-            &rtc->rtp_sender,
-            frame->data, frame->len,
-            frame->is_avcc,
-            frame->rtp_timestamp_90khz,
-            frame->is_keyframe,
-            frame->sps, frame->sps_len,
-            frame->pps, frame->pps_len,
-            slab_acquire_cb,
-            slab_commit_cb,
-            &ctx);
-    }
-    if (pkts > 0) {
-        rtc->rtp_sender.last_rtp_mono_ms = ctx.enqueue_ms;
-    }
-    tailrtc_mutex_unlock(&rtc->send_lock);
-
-    if (ctx.pkts_added > 0) {
-        if (pkts > 0) {
-            tailrtc_mutex_lock(&rtc->stats_lock);
-            rtc->frames_sent++;
-            if (frame->is_keyframe) {
-                rtc->keyframes_sent++;
-            }
-            tailrtc_mutex_unlock(&rtc->stats_lock);
-        }
-        tailrtc_wake_io_thread(rtc);
-    }
-
-    if (pkts < 0 && ctx.emit_failed) {
-        tailrtc_fire_request_keyframe(rtc);
-    }
-
-    return pkts;
-}
-
-int tailrtc_send_video_frame(tailrtc_t *rtc,
-                             const uint8_t *frame_data,
-                             size_t len,
-                             int is_avcc,
-                             uint32_t rtp_timestamp_90khz,
-                             int is_keyframe,
-                             const uint8_t *sps,
-                             size_t sps_len,
-                             const uint8_t *pps,
-                             size_t pps_len)
-{
-    tailrtc_video_frame_t f;
-    memset(&f, 0, sizeof(f));
-    f.codec = TAILRTC_CODEC_H264;
-    f.data = frame_data;
-    f.len = len;
-    f.is_avcc = is_avcc;
-    f.rtp_timestamp_90khz = rtp_timestamp_90khz;
-    f.is_keyframe = is_keyframe;
-    f.sps = sps;
-    f.sps_len = sps_len;
-    f.pps = pps;
-    f.pps_len = pps_len;
-    return tailrtc_send_video_frame_ex(rtc, &f);
 }

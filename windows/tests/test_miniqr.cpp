@@ -1,10 +1,10 @@
-// Standalone unit tests for windows/panel/MiniQr.{h,c}.
+// Standalone unit tests for shared/MiniQr.{h,c}.
 // Build & run:
-//   clang -std=c11 -O2 -fsanitize=address,undefined -Wall -Wextra -Werror -c windows/panel/MiniQr.c -o /tmp/miniqr.o
+//   clang -std=c11 -O2 -fsanitize=address,undefined -Wall -Wextra -Werror -c shared/MiniQr.c -o /tmp/miniqr.o
 //   clang++ -std=c++20 -O2 -fsanitize=address,undefined -Wall -Wextra -Werror windows/tests/test_miniqr.cpp /tmp/miniqr.o -o /tmp/test_miniqr
 //   /tmp/test_miniqr
 
-#include "../panel/MiniQr.h"
+#include "../../shared/MiniQr.h"
 
 #include <cstdint>
 #include <cstdio>

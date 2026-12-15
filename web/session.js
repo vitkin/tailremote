@@ -1,4 +1,4 @@
-import { setViewerOffer, supportsEfficientHEVC } from './codec.js';
+import { createJitterBufferController, setViewerOffer, supportsEfficientHEVC } from './codec.js';
 import { api } from './api.js';
 import { t } from './i18n.js';
 import { inputSender } from './input.js';
@@ -102,13 +102,62 @@ export async function snapshotRtcStats(pc = current?.pc, timeoutMs = 250) {
   }
 }
 
-async function readDecodedFrames(pc) {
+export function isHevcDecodeFailure({
+  diagBefore,
+  diagAfter,
+  keyframeRequested,
+  codecPref,
+  hostSupportsH264,
+  alreadyFellBack,
+  streamReady,
+} = {}) {
+  if (!diagBefore || !diagAfter) return false;
+  return (
+    codecPref === 'auto' &&
+    !alreadyFellBack &&
+    hostSupportsH264 === true &&
+    keyframeRequested === true &&
+    /h265|hevc/i.test(diagAfter.codec || '') &&
+    !streamReady &&
+    diagAfter.framesDecoded === 0 &&
+    Math.max(diagBefore.packetsLost || 0, diagAfter.packetsLost || 0) === 0 &&
+    (diagAfter.framesReceived || 0) >= 2 &&
+    (diagAfter.packetsReceived || 0) >= 30 &&
+    (diagAfter.framesReceived || 0) - (diagBefore.framesReceived || 0) >= 2 &&
+    (diagAfter.packetsReceived || 0) - (diagBefore.packetsReceived || 0) >= 15
+  );
+}
+
+export function createHevcFallbackTracker() {
+  let zeroDecodeSessions = 0;
+  return {
+    reset() {
+      zeroDecodeSessions = 0;
+    },
+    get count() {
+      return zeroDecodeSessions;
+    },
+    record(args) {
+      zeroDecodeSessions = isHevcDecodeFailure(args) ? zeroDecodeSessions + 1 : 0;
+      return zeroDecodeSessions >= 2;
+    },
+  };
+}
+
+export async function readInboundVideoDiag(pc) {
   try {
     const stats = await pc.getStats();
     recordRtcStats(stats, pc);
     for (const report of stats.values()) {
-      if (report.type === 'inbound-rtp' && report.kind === 'video') {
-        return Number(report.framesDecoded || 0);
+      if (report.type === 'inbound-rtp' && (report.kind === 'video' || report.mediaType === 'video')) {
+        const codec = report.codecId ? stats.get?.(report.codecId)?.mimeType || '' : '';
+        return {
+          framesDecoded: Number(report.framesDecoded || 0),
+          framesReceived: Number(report.framesReceived || 0),
+          packetsReceived: Number(report.packetsReceived || 0),
+          packetsLost: Number(report.packetsLost || 0),
+          codec,
+        };
       }
     }
   } catch {}
@@ -122,6 +171,7 @@ export let lastRtcStats = null;
 export let clearConnectOverlay;
 export let setSuppressAutoReconnect;
 export let resetStartupRecovery;
+export let resetHevcAutoFallback;
 export let claimTab;
 export let stopSession;
 export let connect;
@@ -151,11 +201,20 @@ export function initSession({
   let pendingReconnect = false;
   let suppressAutoReconnect = false;
   let startupRecoveryAttempts = 0;
+  let hevcAutoFallback = false;
+  const hevcTracker = createHevcFallbackTracker();
   let foregroundWatchdog = null;
 
   clearConnectOverlay = () => clearTimeout(connectOverlayTimer);
   setSuppressAutoReconnect = (value) => { suppressAutoReconnect = value; };
-  resetStartupRecovery = () => { startupRecoveryAttempts = 0; };
+  resetStartupRecovery = () => {
+    startupRecoveryAttempts = 0;
+    hevcTracker.reset();
+  };
+  resetHevcAutoFallback = () => {
+    hevcAutoFallback = false;
+    hevcTracker.reset();
+  };
 
   function clearAutoReconnect(resetAttempts = false) {
     clearTimeout(autoReconnectTimer);
@@ -207,11 +266,15 @@ export function initSession({
       clearTimeout(session.firstFrameTimer);
       session.firstFrameTimer = null;
     }
-    if (resetAttempts) startupRecoveryAttempts = 0;
+    if (resetAttempts) {
+      startupRecoveryAttempts = 0;
+      hevcTracker.reset();
+    }
   }
 
   function retire(session, pageExit = false) {
     if (!session) return;
+    session.stopJb?.();
     clearFirstFrameWatchdog(session, false);
     session.sendInput?.cancelPending?.();
     if (session === current) getInput().releaseAll({ cancelPaste: true });
@@ -299,7 +362,9 @@ export function initSession({
         pc,
         sendInput: inputSender(channel, mouseChannel),
         sendRaw: (text) => {
-          if (channel.readyState === 'open') channel.send(text);
+          if (channel.readyState !== 'open') return false;
+          channel.send(text);
+          return true;
         },
         audio: prefs.audio,
         id: null,
@@ -332,6 +397,10 @@ export function initSession({
             }
             if (msg?.type === 'direction-switched') {
               directionSwitched();
+              return;
+            }
+            if (msg?.type === 'sas-result' && current === session) {
+              if (msg.ok === false) getTransfer?.()?.showToast(t('sas.requiresUnlock'), 5000);
               return;
             }
             if (msg?.type === 'cursor-embedded' && current === session) {
@@ -385,9 +454,15 @@ export function initSession({
             ensureVideoPlaying();
             return;
           }
-          const decoded = await readDecodedFrames(pc);
+          const diagBefore = await readInboundVideoDiag(pc);
           if (current !== session || firstFrameReady || document.visibilityState !== 'visible' || hostUpdating || suppressAutoReconnect) return;
-          if (decoded === null || decoded === 0) session.sendRaw('request-keyframe');
+          const keyframeRequested = (!diagBefore || diagBefore.framesDecoded === 0) &&
+            Boolean(session.sendRaw('request-keyframe'));
+          if (!keyframeRequested && (!diagBefore || diagBefore.framesDecoded === 0) && channel.readyState !== 'open') {
+            channel.addEventListener('open', () => {
+              if (current === session && !firstFrameReady) session.sendRaw('request-keyframe');
+            }, { once: true });
+          }
           ensureVideoPlaying();
           const retryWaitMs = 2500 + startupRecoveryAttempts * 2000;
           session.firstFrameTimer = setTimeout(async () => {
@@ -398,9 +473,31 @@ export function initSession({
               ensureVideoPlaying();
               return;
             }
-            const after = await readDecodedFrames(pc);
+            const diagAfter = await readInboundVideoDiag(pc);
             if (current !== session || firstFrameReady || document.visibilityState !== 'visible' || hostUpdating || suppressAutoReconnect) return;
-            if (after === null || after === 0 || !isStreamReady()) {
+            const hostCodecs = Array.isArray(getHost()?.codecs) ? getHost().codecs : [];
+            const hostSupportsH264 = hostCodecs.length === 0 || hostCodecs.includes('H264');
+            if (hevcTracker.record({
+              diagBefore,
+              diagAfter,
+              keyframeRequested,
+              codecPref: getPrefs()?.codec,
+              hostSupportsH264,
+              alreadyFellBack: hevcAutoFallback,
+              streamReady: isStreamReady(),
+            })) {
+              hevcAutoFallback = true;
+              hevcTracker.reset();
+              startupRecoveryAttempts = 0;
+              clearAutoReconnect(false);
+              const transfer = getTransfer?.();
+              if (transfer && !transfer.hasActionToast?.()) {
+                transfer.showToast(t('net.switchedH264'), 6000);
+              }
+              connect();
+              return;
+            }
+            if (!diagAfter || diagAfter.framesDecoded === 0 || !isStreamReady()) {
               if (startupRecoveryAttempts < 2) {
                 startupRecoveryAttempts++;
                 clearAutoReconnect(false);
@@ -411,6 +508,10 @@ export function initSession({
                   context: 'WebRTC video stream',
                   error: 'No video frames decoded after recovery retries',
                 });
+                const prefsNow = getPrefs();
+                if (prefsNow && hostSupportsH264 && (prefsNow.codec !== 'H264' || !prefsNow.dataSaver)) {
+                  $('fallbackH264Button').hidden = false;
+                }
               }
             } else {
               ensureVideoPlaying();
@@ -457,14 +558,13 @@ export function initSession({
           }
         });
       };
+      const jb = createJitterBufferController(pc, () => current === session);
+      session.stopJb = jb.stop;
       pc.ontrack = ({ track, receiver }) => {
         if (current !== session) return;
         stream.addTrack(track);
         if (track.kind === 'video') {
-          if (receiver) {
-            if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = 0;
-            if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0;
-          }
+          jb.setReceiver(receiver);
           video.srcObject = stream;
           ensureVideoPlaying();
           track.onunmute = () => {
@@ -487,7 +587,9 @@ export function initSession({
           ensureVideoPlaying();
           scheduleFirstFrameWatchdog();
           scheduleHide();
+          jb.start();
         } else if (pc.connectionState === 'disconnected') {
+          jb.stop();
           snapshotRtcStats(pc);
           if (hostUpdating) return;
           clearTimeout(disconnectTimer);
@@ -496,6 +598,7 @@ export function initSession({
             scheduleAutoReconnect(t('conn.lost'));
           }, 1500);
         } else if (pc.connectionState === 'failed') {
+          jb.stop();
           snapshotRtcStats(pc);
           if (hostUpdating) return;
           if (!scheduleAutoReconnect(t('conn.lost'))) {
@@ -514,9 +617,10 @@ export function initSession({
         pixelWidth: Math.max(2, Math.floor(Math.round(display.pixelWidth) / 2) * 2),
         pixelHeight: Math.max(2, Math.floor(Math.round(display.pixelHeight) / 2) * 2),
       };
-      const autoHEVC = prefs.codec === 'auto' &&
+      const effectiveCodec = hevcAutoFallback && prefs.codec === 'auto' ? 'H264' : prefs.codec;
+      const autoHEVC = effectiveCodec === 'auto' &&
         await supportsEfficientHEVC(host.codecs, localCodecs, streamGeometry, prefs.fps);
-      const preferred = codecName(prefs.codec === 'auto' ? (autoHEVC ? 'H265' : 'H264') : prefs.codec);
+      const preferred = codecName(effectiveCodec === 'auto' ? (autoHEVC ? 'H265' : 'H264') : effectiveCodec);
       if (localCodecs.length && transceiver.setCodecPreferences) {
         const priority = (c) => {
           const name = codecName(c.mimeType);
@@ -529,7 +633,7 @@ export function initSession({
         transceiver.setCodecPreferences([...localCodecs].sort((a, b) => priority(a) - priority(b)));
       }
       if (prefs.audio) pc.addTransceiver('audio', { direction: 'recvonly' });
-      const offerMeta = await setViewerOffer(pc, streamGeometry, prefs.fps, prefs.codec);
+      const offerMeta = await setViewerOffer(pc, streamGeometry, prefs.fps, effectiveCodec);
       // The browser connects to the private UDP candidate in the host answer.
       if (generation !== version) return;
       const request = {
@@ -542,6 +646,7 @@ export function initSession({
       if (prefs.dataSaver) request.maxBitrateMbps = 3;
       if (prefs.codec !== 'auto') request.codec = prefs.codec;
       if (autoHEVC) request.preferredCodec = 'H265';
+      else if (hevcAutoFallback && prefs.codec === 'auto') request.preferredCodec = 'H264';
       if (offerMeta?.hevcLevel) request.hevcLevel = offerMeta.hevcLevel;
       if (switchDirection) request.switchDirection = true;
       if (touchViewer) {

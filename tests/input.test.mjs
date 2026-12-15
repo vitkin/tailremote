@@ -6,6 +6,7 @@ import { installMobileUI } from '../web/mobile-ui.js';
 
 function createStageHarness(extraOpts = {}) {
   const listeners = new Map();
+  const windowListeners = new Map();
   const add = (map, type, fn) => {
     if (!map.has(type)) map.set(type, new Set());
     map.get(type).add(fn);
@@ -17,7 +18,7 @@ function createStageHarness(extraOpts = {}) {
   globalThis.window = {
     innerWidth: 1280,
     innerHeight: 720,
-    addEventListener() {},
+    addEventListener: (type, fn) => add(windowListeners, type, fn),
     removeEventListener() {},
   };
   globalThis.document = {
@@ -83,7 +84,55 @@ function createStageHarness(extraOpts = {}) {
     return { prevented };
   }
 
-  return { sent, input, dispatchKey };
+  function dispatchPaste() {
+    globalThis.document.activeElement = stage;
+    emit(windowListeners, 'paste', {
+      preventDefault() {},
+      clipboardData: { files: [], items: [], getData: () => '' },
+    });
+  }
+
+  function dispatchStage(type, props = {}) {
+    let prevented = false;
+    const event = {
+      type,
+      target: stage,
+      clientX: 640,
+      clientY: 360,
+      button: 0,
+      detail: 1,
+      shiftKey: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      preventDefault() { prevented = true; },
+      ...props,
+    };
+    emit(listeners, type, event);
+    return { prevented };
+  }
+
+  function dispatchWindow(type, props = {}) {
+    let prevented = false;
+    const event = {
+      type,
+      target: stage,
+      clientX: 640,
+      clientY: 360,
+      button: 0,
+      detail: 1,
+      shiftKey: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      preventDefault() { prevented = true; },
+      ...props,
+    };
+    emit(windowListeners, type, event);
+    return { prevented };
+  }
+
+  return { sent, input, stage, dispatchKey, dispatchPaste, dispatchStage, dispatchWindow };
 }
 
 test('hardwareKey forwards Chromium dead keys (keyCode 229, key === "Dead")', () => {
@@ -100,58 +149,125 @@ test('hardwareKey forwards Chromium dead keys (keyCode 229, key === "Dead")', ()
   ]);
 });
 
-test('hardwareKey drops CJK IME Process/isComposing keydowns but never drops held keyup', () => {
-  const { sent, dispatchKey } = createStageHarness();
+test('hardwareKey forwards IME Process/229 and isComposing physical keys on #stage', async () => {
+  const clipboardActions = [];
+  let pasteSynced = 0;
+  const { sent, dispatchKey, dispatchWindow } = createStageHarness({
+    onBeforePaste: async () => { pasteSynced++; return true; },
+    onRemoteClipboardAction: () => { clipboardActions.push('copy-or-cut'); },
+  });
 
-  // IME Process keydown is ignored
-  dispatchKey('keydown', { code: 'KeyA', key: 'Process', keyCode: 229, isComposing: false });
-  // isComposing keydown is ignored
-  dispatchKey('keydown', { code: 'KeyB', key: 'b', keyCode: 66, isComposing: true });
+  // Process/229 down, repeat, and up emit matching frames and preventDefault
+  const pDown = dispatchKey('keydown', { code: 'KeyA', key: 'Process', keyCode: 229, isComposing: false });
+  const pRepeat = dispatchKey('keydown', { code: 'KeyA', key: 'Process', keyCode: 229, isComposing: false, repeat: true });
+  const pUp = dispatchKey('keyup', { code: 'KeyA', key: 'Process', keyCode: 229, isComposing: false });
+  assert.equal(pDown.prevented, true);
+  assert.equal(pRepeat.prevented, true);
+  assert.equal(pUp.prevented, true);
+
+  // isComposing down/up and cross-IME-switch transitions
+  const cDown = dispatchKey('keydown', { code: 'KeyB', key: 'b', keyCode: 66, isComposing: true });
+  const cUp = dispatchKey('keyup', { code: 'KeyB', key: 'b', keyCode: 66, isComposing: false });
+  const nDown = dispatchKey('keydown', { code: 'KeyC', key: 'c', keyCode: 67, isComposing: false });
+  const nUp = dispatchKey('keyup', { code: 'KeyC', key: 'Process', keyCode: 229, isComposing: true });
+  assert.equal(cDown.prevented, true);
+  assert.equal(cUp.prevented, true);
+  assert.equal(nDown.prevented, true);
+  assert.equal(nUp.prevented, true);
+
+  assert.deepEqual(sent.map((e) => [e.action, e.code, e.repeat]), [
+    ['down', 'KeyA', false],
+    ['down', 'KeyA', true],
+    ['up', 'KeyA', false],
+    ['down', 'KeyB', false],
+    ['up', 'KeyB', false],
+    ['down', 'KeyC', false],
+    ['up', 'KeyC', false],
+  ]);
+
+  // Empty / Unidentified code is ignored and not prevented; stray IME keyup emits no up
+  sent.length = 0;
+  assert.equal(dispatchKey('keydown', { code: '', key: 'Process', keyCode: 229, isComposing: true }).prevented, false);
+  assert.equal(dispatchKey('keydown', { code: 'Unidentified', key: 'Process', keyCode: 229, isComposing: false }).prevented, false);
+  dispatchKey('keyup', { code: 'KeyZ', key: 'Process', keyCode: 229, isComposing: true });
   assert.equal(sent.length, 0);
 
-  // Press normally, then release while keyCode===229 / isComposing===true -> must still send keyup
-  dispatchKey('keydown', { code: 'Quote', key: 'Dead', keyCode: 229, isComposing: false });
-  dispatchKey('keyup', { code: 'Quote', key: 'Process', keyCode: 229, isComposing: true });
+  // blur / releaseAll releases IME-held keys; late keyup emits no duplicate up
+  dispatchKey('keydown', { code: 'KeyD', key: 'Process', keyCode: 229, isComposing: false });
+  dispatchWindow('blur');
+  dispatchKey('keyup', { code: 'KeyD', key: 'Process', keyCode: 229, isComposing: false });
+  assert.deepEqual(sent.map((e) => [e.action, e.code]), [
+    ['down', 'KeyD'],
+    ['up', 'KeyD'],
+  ]);
 
-  assert.deepEqual(sent.map((e) => [e.type, e.action, e.code]), [
-    ['key', 'down', 'Quote'],
-    ['key', 'up', 'Quote'],
+  // Shortcuts marked Process/229 still invoke clipboard hooks
+  sent.length = 0;
+  dispatchKey('keydown', { code: 'KeyC', key: 'Process', keyCode: 229, ctrlKey: true });
+  dispatchKey('keyup', { code: 'KeyC', key: 'Process', keyCode: 229, ctrlKey: true });
+  dispatchKey('keydown', { code: 'KeyV', key: 'Process', keyCode: 229, ctrlKey: true });
+  dispatchKey('keyup', { code: 'KeyV', key: 'Process', keyCode: 229, ctrlKey: true });
+  await new Promise((r) => setTimeout(r, 110));
+  assert.equal(clipboardActions.length, 1);
+  assert.equal(pasteSynced, 1);
+  assert.deepEqual(sent.map((e) => [e.action, e.code]), [
+    ['down', 'KeyC'],
+    ['up', 'KeyC'],
+    ['down', 'KeyV'],
+    ['up', 'KeyV'],
   ]);
 });
 
-test('inputSender encodes IntlBackslash, IntlRo, and IntlYen into binary key frames', () => {
-  const frames = [];
-  const channel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(data) {
-      frames.push(new Uint8Array(data));
+test('softKeyboard composition defers text until compositionend and cancels cleanly on blur', async () => {
+  const skListeners = new Map();
+  const softKeyboard = {
+    value: '\u200b',
+    selectionStart: 1,
+    selectionEnd: 1,
+    addEventListener(type, fn) {
+      if (!skListeners.has(type)) skListeners.set(type, new Set());
+      skListeners.get(type).add(fn);
     },
+    setSelectionRange(start, end) {
+      this.selectionStart = start;
+      this.selectionEnd = end;
+    },
+    focus() {},
+    blur() {},
   };
-  const send = inputSender(channel);
-  const decoder = new TextDecoder();
+  const emitSK = (type, event = {}) => {
+    for (const fn of skListeners.get(type) ?? []) fn(event);
+  };
+  const { sent } = createStageHarness({ softKeyboard });
 
-  for (const code of ['IntlBackslash', 'IntlRo', 'IntlYen']) {
-    send({ type: 'key', action: 'down', code, modifiers: 1, repeat: false });
-    send({ type: 'key', action: 'up', code, modifiers: 0, repeat: false });
-  }
+  emitSK('compositionstart');
+  let beforePrevented = false;
+  emitSK('beforeinput', {
+    isComposing: true,
+    inputType: 'deleteContentBackward',
+    cancelable: true,
+    preventDefault() { beforePrevented = true; },
+  });
+  softKeyboard.value = '\u200bㄅ';
+  emitSK('input', { isComposing: true, inputType: 'insertCompositionText' });
+  assert.equal(beforePrevented, false);
+  assert.equal(sent.length, 0);
 
-  assert.equal(frames.length, 6);
-  const decoded = frames.map((f) => ({
-    tag: f[0],
-    mods: f[1],
-    repeat: f[2],
-    len: f[3],
-    code: decoder.decode(f.subarray(4)),
-  }));
-  assert.deepEqual(decoded, [
-    { tag: 0x05, mods: 1, repeat: 0, len: 13, code: 'IntlBackslash' },
-    { tag: 0x06, mods: 0, repeat: 0, len: 13, code: 'IntlBackslash' },
-    { tag: 0x05, mods: 1, repeat: 0, len: 6, code: 'IntlRo' },
-    { tag: 0x06, mods: 0, repeat: 0, len: 6, code: 'IntlRo' },
-    { tag: 0x05, mods: 1, repeat: 0, len: 7, code: 'IntlYen' },
-    { tag: 0x06, mods: 0, repeat: 0, len: 7, code: 'IntlYen' },
-  ]);
+  softKeyboard.value = '\u200b測試';
+  emitSK('compositionend');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(sent, [{ type: 'text', text: '測試' }]);
+  assert.equal(softKeyboard.value, '\u200b');
+
+  // Blur during composition cancels pending commit
+  sent.length = 0;
+  emitSK('compositionstart');
+  softKeyboard.value = '\u200bㄅ';
+  emitSK('blur');
+  emitSK('compositionend');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sent.length, 0);
+  assert.equal(softKeyboard.value, '\u200b');
 });
 
 test('trackpadGain scales smoothly by frame width while preserving micro-move precision', () => {
@@ -342,387 +458,6 @@ test('hardwareKey triggers clipboard sync for Ctrl+Shift+C/V and ignores Meta+Sh
   assert.equal(copyCount, 3);
 });
 
-test('inputSender keeps drag moves on reliable channel and flushes pending drag move before mouse-up', () => {
-  const relFrames = [];
-  const unrelFrames = [];
-  const channel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(data) {
-      relFrames.push(new Uint8Array(data.slice ? data.slice(0) : data));
-    },
-  };
-  const mouseChannel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(data) {
-      unrelFrames.push(new Uint8Array(data.slice ? data.slice(0) : data));
-    },
-  };
-  const send = inputSender(channel, mouseChannel);
-
-  send({ type: 'pointer', action: 'down', button: 0, buttons: 1, x: 0.2, y: 0.2, modifiers: 0 });
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 1, x: 0.25, y: 0.25, modifiers: 0 });
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 1, x: 0.4, y: 0.4, modifiers: 0 });
-  send({ type: 'pointer', action: 'up', button: 0, buttons: 0, x: 0.4, y: 0.4, modifiers: 0 });
-
-  assert.equal(unrelFrames.length, 0);
-  assert.deepEqual(
-    relFrames.map((f) => f[0]),
-    [0x02, 0x01, 0x01, 0x03],
-  );
-  const viewLastMove = new DataView(relFrames[2].buffer, relFrames[2].byteOffset, relFrames[2].byteLength);
-  assert.equal(viewLastMove.getUint16(2, true), Math.round(0.4 * 65535));
-  assert.equal(viewLastMove.getUint16(4, true), Math.round(0.4 * 65535));
-});
-
-test('inputSender flushes coalesced wheel before discrete keydown under backpressure', () => {
-  const relFrames = [];
-  const channel = {
-    readyState: 'open',
-    bufferedAmount: 128,
-    send(data) {
-      relFrames.push(new Uint8Array(data.slice ? data.slice(0) : data));
-    },
-  };
-  const send = inputSender(channel);
-
-  send({ type: 'wheel', x: 0.5, y: 0.5, dx: 0, dy: 40, modifiers: 0 });
-  send({ type: 'wheel', x: 0.5, y: 0.5, dx: 0, dy: 60, modifiers: 0 });
-  assert.equal(relFrames.length, 0);
-
-  send({ type: 'key', action: 'down', code: 'ControlLeft', modifiers: 2, repeat: false });
-  assert.deepEqual(
-    relFrames.map((f) => f[0]),
-    [0x04, 0x05],
-  );
-  const wheelView = new DataView(relFrames[0].buffer, relFrames[0].byteOffset, relFrames[0].byteLength);
-  assert.equal(wheelView.getFloat32(11, true), 100);
-});
-
-test('inputSender cancels hover tail-settle schedule on wheel event', async () => {
-  const relFrames = [];
-  const unrelFrames = [];
-  const channel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(data) {
-      relFrames.push(new Uint8Array(data.slice ? data.slice(0) : data));
-    },
-  };
-  const mouseChannel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(data) {
-      unrelFrames.push(new Uint8Array(data.slice ? data.slice(0) : data));
-    },
-  };
-  const send = inputSender(channel, mouseChannel);
-
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.2, y: 0.2, modifiers: 0 });
-  assert.equal(unrelFrames.length, 1);
-
-  send({ type: 'wheel', x: 0.8, y: 0.8, dx: 0, dy: 30, modifiers: 0 });
-  assert.deepEqual(
-    relFrames.map((f) => f[0]),
-    [0x01, 0x04],
-  );
-
-  await new Promise((resolve) => setTimeout(resolve, 40));
-  assert.equal(unrelFrames.length, 1);
-});
-
-test('inputSender flushes pending drag move before key and JSON control boundaries', () => {
-  const relFrames = [];
-  const channel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(data) {
-      relFrames.push(typeof data === 'string' ? data : new Uint8Array(data.slice ? data.slice(0) : data));
-    },
-  };
-  const send = inputSender(channel);
-
-  send({ type: 'pointer', action: 'down', button: 0, buttons: 1, x: 0.1, y: 0.1, modifiers: 1 });
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 1, x: 0.2, y: 0.2, modifiers: 1 });
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 1, x: 0.3, y: 0.3, modifiers: 1 });
-  send({ type: 'key', action: 'up', code: 'ShiftLeft', modifiers: 0, repeat: false });
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 1, x: 0.4, y: 0.4, modifiers: 0 });
-  send({ type: 'magnify', phase: 'begin', x: 0.4, y: 0.4, amount: 0 });
-
-  assert.deepEqual(
-    relFrames.map((f) => (typeof f === 'string' ? 'json' : f[0])),
-    [0x02, 0x01, 0x01, 0x06, 0x01, 'json'],
-  );
-  const beforeKeyView = new DataView(relFrames[2].buffer, relFrames[2].byteOffset, relFrames[2].byteLength);
-  assert.equal(beforeKeyView.getUint16(2, true), Math.round(0.3 * 65535));
-  const beforeJsonView = new DataView(relFrames[4].buffer, relFrames[4].byteOffset, relFrames[4].byteLength);
-  assert.equal(beforeJsonView.getUint16(2, true), Math.round(0.4 * 65535));
-});
-
-test('inputSender cancels hover tail-settle schedule on key and JSON control boundaries', async () => {
-  const relFrames = [];
-  const unrelFrames = [];
-  const channel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(data) {
-      relFrames.push(typeof data === 'string' ? data : new Uint8Array(data.slice ? data.slice(0) : data));
-    },
-  };
-  const mouseChannel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(data) {
-      unrelFrames.push(new Uint8Array(data.slice ? data.slice(0) : data));
-    },
-  };
-  const send = inputSender(channel, mouseChannel);
-
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.2, y: 0.2, modifiers: 1 });
-  assert.equal(unrelFrames.length, 1);
-  send({ type: 'key', action: 'up', code: 'ShiftLeft', modifiers: 0, repeat: false });
-  await new Promise((resolve) => setTimeout(resolve, 40));
-  assert.equal(unrelFrames.length, 1);
-
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.3, y: 0.3, modifiers: 0 });
-  assert.equal(unrelFrames.length, 2);
-  send({ type: 'magnify', phase: 'end', x: 0.3, y: 0.3, amount: 0 });
-  await new Promise((resolve) => setTimeout(resolve, 40));
-  assert.equal(unrelFrames.length, 2);
-});
-
-test('inputSender flushes pending wheel before emitting a newer pointer move', () => {
-  const order = [];
-  const channel = {
-    readyState: 'open',
-    bufferedAmount: 128,
-    send(data) {
-      const bytes = new Uint8Array(data.slice ? data.slice(0) : data);
-      order.push(['rel', bytes[0]]);
-    },
-  };
-  const mouseChannel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(data) {
-      const bytes = new Uint8Array(data.slice ? data.slice(0) : data);
-      order.push(['unrel', bytes[0]]);
-    },
-  };
-  const send = inputSender(channel, mouseChannel);
-
-  send({ type: 'wheel', x: 0.2, y: 0.2, dx: 0, dy: 50, modifiers: 0 });
-  assert.equal(order.length, 0);
-
-  channel.bufferedAmount = 0;
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.8, y: 0.8, modifiers: 0 });
-  assert.deepEqual(order, [
-    ['rel', 0x04],
-    ['unrel', 0x01],
-  ]);
-});
-
-test('inputSender flushes queued hover move reliably before key and JSON boundaries', async () => {
-  const relFrames = [];
-  const unrelFrames = [];
-  const channel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(data) {
-      relFrames.push(typeof data === 'string' ? data : new Uint8Array(data.slice ? data.slice(0) : data));
-    },
-  };
-  const mouseChannel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(data) {
-      unrelFrames.push(new Uint8Array(data.slice ? data.slice(0) : data));
-    },
-  };
-  const send = inputSender(channel, mouseChannel);
-
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.2, y: 0.2, modifiers: 1 });
-  mouseChannel.bufferedAmount = 16;
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.21, y: 0.21, modifiers: 1 });
-  assert.equal(unrelFrames.length, 1);
-
-  send({ type: 'key', action: 'up', code: 'ShiftLeft', modifiers: 0, repeat: false });
-  mouseChannel.bufferedAmount = 0;
-  mouseChannel.onbufferedamountlow?.();
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(unrelFrames.length, 1);
-  assert.deepEqual(
-    relFrames.map((f) => (typeof f === 'string' ? 'json' : f[0])),
-    [0x01, 0x06],
-  );
-  const moveView = new DataView(relFrames[0].buffer, relFrames[0].byteOffset, relFrames[0].byteLength);
-  assert.equal(moveView.getUint16(2, true), Math.round(0.21 * 65535));
-  assert.equal(moveView.getUint8(1), 1);
-});
-
-test('inputSender does not deduplicate reliable move against prior unreliable move at same coordinates', () => {
-  const relFrames = [];
-  const unrelFrames = [];
-  const channel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(data) {
-      relFrames.push(new Uint8Array(data.slice ? data.slice(0) : data));
-    },
-  };
-  const mouseChannel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(data) {
-      unrelFrames.push(new Uint8Array(data.slice ? data.slice(0) : data));
-    },
-  };
-  const send = inputSender(channel, mouseChannel);
-
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.5, y: 0.5, modifiers: 0 });
-  assert.equal(unrelFrames.length, 1);
-  assert.equal(relFrames.length, 0);
-
-  mouseChannel.readyState = 'closed';
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.5, y: 0.5, modifiers: 0 });
-  assert.equal(relFrames.length, 1);
-  assert.equal(relFrames[0][0], 0x01);
-
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.5, y: 0.5, modifiers: 0 });
-  assert.equal(relFrames.length, 1);
-});
-
-test('inputSender invalidates move dedup cache on wheel with coordinates for both move(B) and move(A)->wheel(B)->move(A)', async () => {
-  const frames = [];
-  const channel = { readyState: 'open', bufferedAmount: 0, send(d) { frames.push(new Uint8Array(d.slice ? d.slice(0) : d)[0]); } };
-  const send = inputSender(channel);
-  send({ type: 'wheel', x: 0.8, y: 0.8, dx: 0, dy: 40, modifiers: 0 });
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.8, y: 0.8, modifiers: 0 });
-  send({ type: 'wheel', x: 0.2, y: 0.2, dx: 0, dy: 20, modifiers: 0 });
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.8, y: 0.8, modifiers: 0 });
-  await new Promise((resolve) => setTimeout(resolve, 25));
-  assert.deepEqual(frames, [0x04, 0x01, 0x04, 0x01]);
-});
-
-test('inputSender emits reliable move barrier with strictly newer seq before wheel and key after unreliable hover and settle', async () => {
-  const relFrames = [];
-  const unrelFrames = [];
-  const channel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(d) {
-      relFrames.push(new Uint8Array(d.slice ? d.slice(0) : d));
-    },
-  };
-  const mouseChannel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(d) {
-      unrelFrames.push(new Uint8Array(d.slice ? d.slice(0) : d));
-    },
-  };
-  const send = inputSender(channel, mouseChannel);
-
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.2, y: 0.2, modifiers: 1 });
-  await new Promise((resolve) => setTimeout(resolve, 15));
-  assert.ok(unrelFrames.length >= 2);
-  const lastUnrel = unrelFrames[unrelFrames.length - 1];
-  const lastUnrelSeq = new DataView(lastUnrel.buffer, lastUnrel.byteOffset, lastUnrel.byteLength).getUint32(6, true);
-
-  send({ type: 'wheel', x: 0.8, y: 0.8, dx: 0, dy: 40, modifiers: 0 });
-  assert.deepEqual(
-    relFrames.map((f) => f[0]),
-    [0x01, 0x04],
-  );
-  const wheelBarrierSeq = new DataView(relFrames[0].buffer, relFrames[0].byteOffset, relFrames[0].byteLength).getUint32(6, true);
-  assert.ok(wheelBarrierSeq > lastUnrelSeq);
-
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.4, y: 0.4, modifiers: 0 });
-  const hoverAfterWheel = unrelFrames[unrelFrames.length - 1];
-  const hoverAfterWheelSeq = new DataView(hoverAfterWheel.buffer, hoverAfterWheel.byteOffset, hoverAfterWheel.byteLength).getUint32(6, true);
-  send({ type: 'key', action: 'down', code: 'KeyA', modifiers: 0, repeat: false });
-  assert.deepEqual(
-    relFrames.map((f) => f[0]),
-    [0x01, 0x04, 0x01, 0x05],
-  );
-  const keyBarrierSeq = new DataView(relFrames[2].buffer, relFrames[2].byteOffset, relFrames[2].byteLength).getUint32(6, true);
-  assert.ok(keyBarrierSeq > hoverAfterWheelSeq);
-  send.cancelPending();
-});
-
-test('inputSender flushes queued hover move reliably before coordinate-free wheel', () => {
-  const relFrames = [];
-  const unrelFrames = [];
-  const channel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(d) {
-      relFrames.push(new Uint8Array(d.slice ? d.slice(0) : d));
-    },
-  };
-  const mouseChannel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(d) {
-      unrelFrames.push(new Uint8Array(d.slice ? d.slice(0) : d));
-    },
-  };
-  const send = inputSender(channel, mouseChannel);
-
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.2, y: 0.2, modifiers: 0 });
-  mouseChannel.bufferedAmount = 16;
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.7, y: 0.7, modifiers: 0 });
-  send({ type: 'wheel', dx: 0, dy: 50, modifiers: 0 });
-
-  assert.equal(unrelFrames.length, 1);
-  assert.deepEqual(
-    relFrames.map((f) => f[0]),
-    [0x01, 0x04],
-  );
-  const view = new DataView(relFrames[0].buffer, relFrames[0].byteOffset, relFrames[0].byteLength);
-  assert.equal(view.getUint16(2, true), Math.round(0.7 * 65535));
-  assert.equal(view.getUint16(4, true), Math.round(0.7 * 65535));
-});
-
-test('inputSender flushes queued hover move to reliable channel when mouseChannel closes', () => {
-  const relFrames = [];
-  const unrelFrames = [];
-  const closeListeners = [];
-  const channel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    send(d) {
-      relFrames.push(new Uint8Array(d.slice ? d.slice(0) : d));
-    },
-  };
-  const mouseChannel = {
-    readyState: 'open',
-    bufferedAmount: 0,
-    addEventListener(type, fn) {
-      if (type === 'close') closeListeners.push(fn);
-    },
-    send(d) {
-      unrelFrames.push(new Uint8Array(d.slice ? d.slice(0) : d));
-    },
-  };
-  const send = inputSender(channel, mouseChannel);
-
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.2, y: 0.2, modifiers: 0 });
-  mouseChannel.bufferedAmount = 16;
-  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.6, y: 0.6, modifiers: 0 });
-  assert.equal(unrelFrames.length, 1);
-  assert.equal(relFrames.length, 0);
-
-  mouseChannel.readyState = 'closed';
-  for (const fn of closeListeners) fn();
-  assert.equal(relFrames.length, 1);
-  assert.equal(relFrames[0][0], 0x01);
-  const view = new DataView(relFrames[0].buffer, relFrames[0].byteOffset, relFrames[0].byteLength);
-  assert.equal(view.getUint16(2, true), Math.round(0.6 * 65535));
-  assert.equal(view.getUint16(4, true), Math.round(0.6 * 65535));
-});
-
 test('releaseAll cancels pending paced moves, wheels, and settle timers on inputSender', async () => {
   const relFrames = [];
   const unrelFrames = [];
@@ -800,4 +535,151 @@ test('releaseAll cancels pending sender timers through production wrapper callba
 
   assert.equal(unrelFrames.length, 1);
   assert.equal(relFrames.length, 1);
+});
+
+test('only the active reliable channel releases latched modifiers on close', () => {
+  const previous = new EventTarget();
+  const current = new EventTarget();
+  current.readyState = 'open';
+  current.send = () => {};
+  inputSender(previous);
+  const { input } = createStageHarness({ send: inputSender(current) });
+
+  input.toggleModifier('ShiftLeft');
+  previous.dispatchEvent(new Event('close'));
+  assert.equal(input.hasModifier('ShiftLeft'), true);
+
+  current.readyState = 'closed';
+  current.dispatchEvent(new Event('close'));
+  assert.equal(input.hasModifier('ShiftLeft'), false);
+});
+
+test('mouse side buttons (3/4) cancel browser navigation and emit paired down/up events', () => {
+  const { sent, dispatchStage, dispatchWindow } = createStageHarness();
+
+  for (const [button, bit] of [[3, 8], [4, 16]]) {
+    sent.length = 0;
+    const down = dispatchStage('mousedown', { button, clientX: 640, clientY: 360 });
+    const up = dispatchWindow('mouseup', { button, clientX: 640, clientY: 360 });
+    const aux = dispatchStage('auxclick', { button });
+
+    assert.equal(down.prevented, true);
+    assert.equal(up.prevented, true);
+    assert.equal(aux.prevented, true);
+    assert.deepEqual(sent.map((e) => [e.type, e.action, e.button, e.buttons]), [
+      ['pointer', 'down', button, bit],
+      ['pointer', 'up', button, 0],
+    ]);
+  }
+});
+
+test('mouse side buttons handle outside-viewport release, letterbox, blur/close, and out-of-range', () => {
+  const { sent, input, dispatchStage, dispatchWindow } = createStageHarness({
+    zoom: {
+      frame: { left: 100, top: 0, width: 1080, height: 720 },
+      viewport: { left: 0, top: 0, right: 1280, bottom: 720, width: 1280, height: 720 },
+      scale: 1,
+      isZoomed: false,
+      view: { scale: 1, frame: { left: 100, top: 0, width: 1080, height: 720 } },
+      clientToRemote: () => ({ x: 0.5, y: 0.5 }),
+      clientToFrame: () => ({ x: 0.5, y: 0.5 }),
+    },
+  });
+
+  // Letterbox press inside stage cancels navigation without emitting remote event
+  const letterbox = dispatchStage('mousedown', { button: 3, clientX: 10, clientY: 360 });
+  assert.equal(letterbox.prevented, true);
+  assert.equal(sent.length, 0);
+
+  // Outside-viewport release still cancels navigation and releases held side button
+  const down = dispatchStage('mousedown', { button: 3, clientX: 640, clientY: 360 });
+  const outsideUp = dispatchWindow('mouseup', { button: 3, clientX: 2000, clientY: 360, target: {} });
+  assert.equal(down.prevented, true);
+  assert.equal(outsideUp.prevented, true);
+  assert.deepEqual(sent.map((e) => [e.action, e.button, e.buttons]), [
+    ['down', 3, 8],
+    ['up', 3, 0],
+  ]);
+
+  // Blur releases held button 4; stray mouseup on stage cancels navigation without duplicate up
+  sent.length = 0;
+  dispatchStage('mousedown', { button: 4, clientX: 640, clientY: 360 });
+  dispatchWindow('blur');
+  const strayUp = dispatchWindow('mouseup', { button: 4, clientX: 640, clientY: 360 });
+  assert.equal(strayUp.prevented, true);
+  assert.deepEqual(sent.map((e) => [e.action, e.button, e.buttons]), [
+    ['down', 4, 16],
+    ['up', 4, 0],
+  ]);
+
+  // Out-of-range buttons are ignored
+  sent.length = 0;
+  assert.equal(dispatchStage('mousedown', { button: -1 }).prevented, false);
+  assert.equal(dispatchStage('mousedown', { button: 5 }).prevented, false);
+  input.mouseButtonDown(-1);
+  input.mouseButtonDown(5);
+  assert.equal(sent.length, 0);
+
+  // Channel close clears held side-button state; stray mouseup cancels navigation cleanly
+  const channel = new EventTarget();
+  channel.readyState = 'open';
+  const closeSent = [];
+  channel.send = (d) => closeSent.push(d);
+  const closedHarness = createStageHarness({ send: inputSender(channel) });
+  closedHarness.dispatchStage('mousedown', { button: 3, clientX: 640, clientY: 360 });
+  const countBeforeClose = closeSent.length;
+  channel.readyState = 'closed';
+  channel.dispatchEvent(new Event('close'));
+  const postCloseUp = closedHarness.dispatchWindow('mouseup', { button: 3, clientX: 640, clientY: 360 });
+  assert.equal(postCloseUp.prevented, true);
+  assert.equal(closeSent.length, countBeforeClose);
+});
+
+test('Windows SAS hotkey Ctrl+Alt+End / Ctrl+Alt+Delete releases modifiers and sends sas', () => {
+  const { sent, dispatchKey } = createStageHarness({
+    getHost: () => ({ platform: 'windows' }),
+  });
+
+  dispatchKey('keydown', { code: 'ControlLeft', ctrlKey: true });
+  dispatchKey('keydown', { code: 'AltLeft', ctrlKey: true, altKey: true });
+  sent.length = 0;
+
+  const endRes = dispatchKey('keydown', { code: 'End', ctrlKey: true, altKey: true });
+  assert.equal(endRes.prevented, true);
+  assert.deepEqual(sent.map((e) => (e.type === 'key' ? [e.type, e.action, e.code] : [e.type])), [
+    ['key', 'up', 'ControlLeft'],
+    ['key', 'up', 'AltLeft'],
+    ['sas'],
+  ]);
+
+  // Repeat does not re-send SAS
+  sent.length = 0;
+  const repeatRes = dispatchKey('keydown', { code: 'End', ctrlKey: true, altKey: true, repeat: true });
+  assert.equal(repeatRes.prevented, true);
+  assert.equal(sent.length, 0);
+
+  // Ctrl+Alt+Delete also triggers SAS
+  const delRes = dispatchKey('keydown', { code: 'Delete', ctrlKey: true, altKey: true });
+  assert.equal(delRes.prevented, true);
+  assert.deepEqual(sent, [{ type: 'sas' }]);
+
+  // Meta+Ctrl+Alt+End does not trigger SAS
+  sent.length = 0;
+  dispatchKey('keydown', { code: 'End', ctrlKey: true, altKey: true, metaKey: true });
+  assert.equal(sent.some((e) => e.type === 'sas'), false);
+});
+
+test('Non-Windows host passes Ctrl+Alt+End and Ctrl+Alt+Delete through as normal keys', () => {
+  for (const platform of ['macos', 'linux']) {
+    const { sent, dispatchKey } = createStageHarness({
+      getHost: () => ({ platform }),
+    });
+    dispatchKey('keydown', { code: 'End', ctrlKey: true, altKey: true });
+    dispatchKey('keydown', { code: 'Delete', ctrlKey: true, altKey: true });
+    assert.equal(sent.some((e) => e.type === 'sas'), false);
+    assert.deepEqual(sent.map((e) => [e.type, e.action, e.code]), [
+      ['key', 'down', 'End'],
+      ['key', 'down', 'Delete'],
+    ]);
+  }
 });

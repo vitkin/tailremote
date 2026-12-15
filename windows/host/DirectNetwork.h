@@ -27,6 +27,9 @@ bool constantTimeEqual(std::string_view a, std::string_view b);
 DirectConfig loadDirectConfig();
 bool saveDirectConfig(const DirectConfig& cfg, std::string* err = nullptr);
 
+bool isExcludedDirectIPv4(std::string_view ip);
+int directInterfaceRank(const DirectInterface& item, uint32_t ifType, bool isHardware, bool hasGateway);
+
 std::vector<DirectInterface> listDirectInterfaces();
 std::string resolveDirectHostIP(const std::string& hostHeader, const std::string& clientIP);
 std::string directBaseURL(const std::string& ip, uint16_t port);

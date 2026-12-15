@@ -22,7 +22,11 @@ typedef struct {
     char color8[16]; /* muted / bright black */
 } tr_omarchy_theme_t;
 
-/* Read ~/.config/omarchy/current/theme/colors.toml if present. */
+/* Resolve the Omarchy base directory containing omarchy/current/theme/colors.toml
+ * or omarchy/current ($XDG_STATE_HOME / ~/.local/state first, then $XDG_CONFIG_HOME / ~/.config). */
+bool tr_omarchy_resolve_base(char *out, size_t cap);
+
+/* Read Omarchy current theme colors.toml if present. */
 bool tr_omarchy_read_theme(tr_omarchy_theme_t *out);
 
 /* Read an explicit Omarchy colors.toml file (e.g. for preview rendering or testing). */

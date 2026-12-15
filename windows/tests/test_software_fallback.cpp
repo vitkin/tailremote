@@ -1,4 +1,4 @@
-#include "../host/CapturePolicy.h"
+#include "../host/media/CapturePolicy.h"
 
 #include <cmath>
 #include <cstdio>
@@ -130,8 +130,24 @@ static void testBgraToNv12OddDimensionsAndSubsampling() {
     for (uint8_t v : guard) CHECK(v == 0x5A);
 }
 
+static void testDesktopSwitchPolicy() {
+    CHECK(desktopRespawnBackoffMs(1) == 0);
+    CHECK(desktopRespawnBackoffMs(2) == 0);
+    CHECK(desktopRespawnBackoffMs(3) == 50);
+    CHECK(desktopRespawnBackoffMs(5) == 50);
+    CHECK(desktopRespawnBackoffMs(6) == 150);
+
+    CHECK(!shouldRetryFreshThreadDesktopAttach(0u));
+    CHECK(!shouldRetryFreshThreadDesktopAttach(5u));
+    CHECK(!shouldRetryFreshThreadDesktopAttach(170u));
+    CHECK(shouldRetryFreshThreadDesktopAttach(1u));
+    CHECK(shouldRetryFreshThreadDesktopAttach(2u));
+    CHECK(shouldRetryFreshThreadDesktopAttach(31u));
+}
+
 int main() {
     testSoftwareFallbackPolicy();
+    testDesktopSwitchPolicy();
     testBgraToNv12Bt709Colors();
     testBgraToNv12OddDimensionsAndSubsampling();
     std::printf("PASS test_software_fallback (%d checks)\n", g_checks);

@@ -209,7 +209,7 @@ export function installTouchInput({
         hardwarePointer = false;
         renderCursor();
       }
-      event.preventDefault();
+      if (event.cancelable) event.preventDefault();
       endDrag();
       const touches = event.targetTouches;
       const count = touches.length;
@@ -249,7 +249,7 @@ export function installTouchInput({
     'touchmove',
     (event) => {
       if (!gesture || !zoom.frame) return;
-      event.preventDefault();
+      if (event.cancelable) event.preventDefault();
       const g = gesture;
       const touches = event.targetTouches;
       if (touches.length !== g.count) return;
@@ -301,7 +301,7 @@ export function installTouchInput({
     'touchend',
     (event) => {
       if (!gesture) return;
-      event.preventDefault();
+      if (event.cancelable) event.preventDefault();
       clearTimeout(holdTimer);
       if (event.targetTouches.length) return;
       if (gesture.drag) endDrag();

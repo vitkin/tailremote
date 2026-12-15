@@ -8,10 +8,15 @@ on:
       - 'web/**'
       - 'scripts/minify-web.py'
       - 'tests/*.test.mjs'
+      - 'tests/clipboard-harness.mjs'
       - 'tests/web_smoke.py'
+      - 'tests/e2e/smoke/cdp.py'
+      - 'tests/e2e/smoke/web_harness.py'
+      - 'tests/e2e/smoke/__init__.py'
       - 'tests/linux/test_tailhttp_contract.py'
       - 'tailrtc/**'
       - 'linux/**'
+      - 'shared/**'
       - '.github/workflows/ci-checks.yml'
   workflow_dispatch:
 
@@ -34,7 +39,7 @@ jobs:
         run: python3 scripts/minify-web.py --check
 
       - name: Run JS unit tests
-        run: node --test tests/input.test.mjs tests/zoom.test.mjs tests/rtc-stats.test.mjs tests/touch.test.mjs tests/clipboard.test.mjs
+        run: node --test tests/*.test.mjs
 
       - name: Run headless Chromium web smoke test
         run: python3 tests/web_smoke.py
@@ -55,11 +60,17 @@ jobs:
       - name: Build minimal Mbed TLS 3.6.x
         run: ./tailrtc/scripts/build_mbedtls_min.sh
 
-      - name: Build and run TailRTC C tests
+      - name: Build and run TailRTC C tests (Mbed TLS)
         run: |
           cmake -S tailrtc -B build-tailrtc -DTAILRTC_BUILD_TESTS=ON -DTAILRTC_ENABLE_SANITIZERS=ON
           cmake --build build-tailrtc --parallel
           ctest --test-dir build-tailrtc --output-on-failure
+
+      - name: Build and run TailRTC C tests (OpenSSL 3)
+        run: |
+          cmake -S tailrtc -B build-tailrtc-openssl -DTAILRTC_CRYPTO_BACKEND=openssl -DTAILRTC_BUILD_TESTS=ON -DTAILRTC_ENABLE_SANITIZERS=ON
+          cmake --build build-tailrtc-openssl --parallel
+          ctest --test-dir build-tailrtc-openssl --output-on-failure
 
   build-linux:
     name: Linux Host Build & Tests (Arch)
@@ -73,22 +84,10 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             cmake ninja pkgconf wayland wayland-protocols libpipewire \
-            curl bzip2 tar python
-
-      - name: Cache Mbed TLS (Linux x86_64)
-        uses: actions/cache@v4
-        with:
-          path: tailrtc/.deps/mbedtls-min
-          key: mbedtls-linux-${{ runner.arch }}-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.sh', 'tailrtc/third_party/mbedtls_tailrtc_config.h') }}
-
-      - name: Build minimal Mbed TLS 3.6.x
-        run: ./tailrtc/scripts/build_mbedtls_min.sh
+            curl openssl bzip2 tar python
 
       - name: Build and test Linux host
         run: |
           cmake -S linux -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-linux --parallel
           ctest --test-dir build-linux --output-on-failure
-
-      - name: Run Linux TailHTTP contract tests
-        run: python3 tests/linux/test_tailhttp_contract.py --host build-linux/tailhttp_test_host

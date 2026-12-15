@@ -24,7 +24,7 @@ on:
       draft:
         description: 'Create GitHub Release as a draft (e.g. before swapping in signed Windows binaries)'
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -121,11 +121,11 @@ jobs:
           path: tailrtc/.deps/mbedtls-min
           key: mbedtls-macos-${{ runner.arch }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.sh', 'tailrtc/third_party/mbedtls_tailrtc_config.h', 'tailrtc/third_party/apple_alt/**') }}
 
-      - name: Install esbuild for AST web minification
+      - name: Install esbuild and xz
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
-        run: brew install esbuild
+        run: brew install esbuild xz
 
       - name: macOS Release GUI smoke & deterministic UI fuzzer
         run: |
@@ -186,6 +186,7 @@ jobs:
           name: macos-arm64
           path: |
             macos/dist/TailRemote-${{ needs.meta.outputs.version }}-arm64.zip
+            macos/dist/TailRemote-${{ needs.meta.outputs.version }}-arm64.tar.xz
             macos/dist/TailRemote-${{ needs.meta.outputs.version }}-arm64.dmg
 
   build-windows:
@@ -206,7 +207,7 @@ jobs:
       - name: Install esbuild for AST web minification
         shell: pwsh
         run: |
-          npm install -g esbuild
+          npm install -g esbuild@0.28.2
           $npmRoot = (npm root -g).Trim()
           foreach ($cand in @(
             (Join-Path $npmRoot 'esbuild\node_modules\@esbuild\win32-x64\esbuild.exe'),
@@ -304,16 +305,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             cmake ninja pkgconf wayland wayland-protocols libpipewire wl-clipboard \
-            curl bzip2 tar zstd python esbuild nodejs
-
-      - name: Cache Mbed TLS (Linux x86_64)
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: tailrtc/.deps/mbedtls-min
-          key: mbedtls-linux-${{ runner.arch }}-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.sh', 'tailrtc/third_party/mbedtls_tailrtc_config.h') }}
-
-      - name: Build minimal Mbed TLS
-        run: ./tailrtc/scripts/build_mbedtls_min.sh
+            curl openssl bzip2 tar zstd python esbuild nodejs
 
       - name: Build Arch package
         env:
@@ -388,6 +380,7 @@ jobs:
           V="${{ needs.meta.outputs.version }}"
           [[ -f "release-artifacts/TailRemote-${V}-arm64.dmg" ]] && cp "release-artifacts/TailRemote-${V}-arm64.dmg" "latest-aliases/TailRemote-arm64.dmg"
           [[ -f "release-artifacts/TailRemote-${V}-arm64.zip" ]] && cp "release-artifacts/TailRemote-${V}-arm64.zip" "latest-aliases/TailRemote-arm64.zip"
+          [[ -f "release-artifacts/TailRemote-${V}-arm64.tar.xz" ]] && cp "release-artifacts/TailRemote-${V}-arm64.tar.xz" "latest-aliases/TailRemote-arm64.tar.xz"
           [[ -f "release-artifacts/TailRemote-${V}-windows-x64-setup.exe" ]] && cp "release-artifacts/TailRemote-${V}-windows-x64-setup.exe" "latest-aliases/TailRemote-windows-x64-setup.exe"
           [[ -f "release-artifacts/TailRemote-${V}-windows-x64.zip" ]] && cp "release-artifacts/TailRemote-${V}-windows-x64.zip" "latest-aliases/TailRemote-windows-x64.zip"
           shopt -s nullglob
@@ -405,21 +398,27 @@ jobs:
           RELEASE_NOTES: ${{ inputs.notes || format('TailRemote {0}', needs.meta.outputs.tag) }}
         run: |
           printf '%s' "$RELEASE_NOTES" > release-notes.txt
-          if gh release view "${{ needs.meta.outputs.tag }}" >/dev/null 2>&1; then
-            git fetch origin "refs/tags/${{ needs.meta.outputs.tag }}:refs/tags/${{ needs.meta.outputs.tag }}"
-            TAG_SHA=$(git rev-parse "${{ needs.meta.outputs.tag }}^{commit}")
-            if [[ "$TAG_SHA" != "$GITHUB_SHA" ]]; then
-              echo "::error::Release tag ${{ needs.meta.outputs.tag }} points to $TAG_SHA; expected $GITHUB_SHA."
+          TAG="${{ needs.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            IS_DRAFT=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+            if [[ "$IS_DRAFT" != "true" ]]; then
+              echo "::error::Refusing to overwrite assets on published release $TAG"
               exit 1
             fi
-            gh release upload "${{ needs.meta.outputs.tag }}" release-artifacts/* latest-aliases/* --clobber
+            git fetch origin "refs/tags/${TAG}:refs/tags/${TAG}"
+            TAG_SHA=$(git rev-parse "${TAG}^{commit}")
+            if [[ "$TAG_SHA" != "$GITHUB_SHA" ]]; then
+              echo "::error::Release tag ${TAG} points to $TAG_SHA; expected $GITHUB_SHA."
+              exit 1
+            fi
+            gh release upload "$TAG" release-artifacts/* latest-aliases/* --clobber
           else
             EXTRA_FLAG="--latest"
             if [[ "${{ inputs.draft }}" == "true" ]]; then
               EXTRA_FLAG="--draft"
             fi
-            gh release create "${{ needs.meta.outputs.tag }}" release-artifacts/* latest-aliases/* \
-            --title "TailRemote ${{ needs.meta.outputs.tag }}" \
+            gh release create "$TAG" release-artifacts/* latest-aliases/* \
+            --title "TailRemote ${TAG}" \
             --target "$GITHUB_SHA" \
             --notes-file release-notes.txt \
             "$EXTRA_FLAG"

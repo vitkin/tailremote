@@ -17,6 +17,13 @@ body:
         - Omarchy / Arch Linux (Hyprland x86_64)
     validations:
       required: true
+  - type: input
+    id: version
+    attributes:
+      label: TailRemote Version
+      placeholder: "e.g. 2.1.0 (from menu bar / tray / tailremote --version)"
+    validations:
+      required: true
   - type: dropdown
     id: network_mode
     attributes:
@@ -44,5 +51,5 @@ body:
     id: status
     attributes:
       label: "Diagnostic output (optional)"
-      description: "Paste the output of `tailremote status` (redact your hostname or IP if needed)."
+      description: "Paste the output of `tailremote status` or `Copy for AI` from the viewer error/overlay (redact your hostname or IP if needed)."
       render: text

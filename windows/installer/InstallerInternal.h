@@ -12,6 +12,8 @@ bool isServiceInstalled();
 bool isSafeInstallDir(const std::wstring &dir, std::wstring &errOut);
 std::wstring selfPath();
 std::wstring defaultInstallDir();
+bool hardenInstallDirAcl(const std::wstring &targetDir, std::wstring &errOut);
+bool extractProtectedPayloadFromSetupExe(const std::wstring &setupExePath, std::wstring &stageDirOut, std::wstring &errOut);
 bool performInstall(const std::wstring &targetDirStr, bool installService, bool desktopShortcut, std::wstring &errOut);
 bool performUninstall(std::wstring &errOut);
 int runInstaller(HINSTANCE instance, int show);

@@ -32,7 +32,7 @@ bool isVirtualOutput(const std::wstring& deviceName);
 bool sendPipeCommand(const std::wstring& command, std::string* response = nullptr);
 
 // Writes C:\VirtualDisplayDriver\vdd_settings.xml with the requested monitor count and custom resolution.
-bool writeSettingsXml(int monitorCount, int customWidth, int customHeight, std::string& error);
+bool writeSettingsXml(int monitorCount, int customWidth, int customHeight, std::string& error, int preferredHz = 0);
 
 // Ensures virtual display exists at the requested dimensions (applying hiDPI 2x pixel dimensions when requested).
 // Requires driver to be installed first.

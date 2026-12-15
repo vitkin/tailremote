@@ -1,5 +1,6 @@
 #pragma once
 #include "SmallContainers.h"
+#include "../../shared/transfer_pacer.h"
 #include <winsock2.h>
 #include <atomic>
 #include <condition_variable>
@@ -13,15 +14,6 @@
 namespace tv::http {
 class TransferPacer {
 public:
-    static constexpr uint64_t initialYieldCapBytesPerSec = 2ull * 1024 * 1024;
-    static constexpr uint64_t minYieldCapBytesPerSec = 512ull * 1024;
-    static constexpr uint64_t maxYieldCapBytesPerSec = 32ull * 1024 * 1024;
-    static constexpr uint64_t decreaseCooldownNs = 500'000'000ull;
-    static constexpr uint64_t recoveryDelayNs = 2'000'000'000ull;
-    static constexpr uint64_t recoveryStepIntervalNs = 1'000'000'000ull;
-    static constexpr uint64_t maxBurstNs = 20'000'000ull;
-    static constexpr uint64_t maxSingleWaitNs = 250'000'000ull;
-
     void sessionStarted();
     void sessionEnded();
     void noteCongestion();
@@ -36,9 +28,7 @@ private:
     std::atomic<uint64_t> capBytesPerSec_{0};
     std::mutex mutex_;
     int activeSessions_ = 0;
-    uint64_t lastCongestionNs_ = 0;
-    uint64_t lastAdjustNs_ = 0;
-    uint64_t nextAllowedNs_ = 0;
+    tr_pacer_clock_t clock_{};
 };
 
 TransferPacer& globalTransferPacer();

@@ -26,16 +26,27 @@ TAILREMOTE_UI_TEST=0 ./build.sh
 app="$PWD/.build/TailRemote.app"
 base="TailRemote-${version}-${arch}"
 zip_path="$dist/${base}.zip"
+tar_xz_path="$dist/${base}.tar.xz"
 dmg_path="$dist/${base}.dmg"
 staging="$dist/.dmg-staging"
 
-rm -f "$zip_path" "$dmg_path"
+package_tar_xz() {
+    rm -f "$tar_xz_path"
+    if ! command -v xz >/dev/null 2>&1; then
+        return 0
+    fi
+    COPYFILE_DISABLE=1 tar -C "$(dirname "$app")" -cf - "$(basename "$app")" \
+        | xz -9e > "$tar_xz_path"
+}
+
+rm -f "$zip_path" "$tar_xz_path" "$dmg_path"
 rm -rf "$staging"
 mkdir -p "$staging"
 cp -R "$app" "$staging/TailRemote.app"
 ln -s /Applications "$staging/Applications"
 
 ditto -c -k --norsrc --noextattr --keepParent "$app" "$zip_path"
+package_tar_xz
 hdiutil create -volname "TailRemote" -srcfolder "$staging" -fs HFS+ -fsargs "-c c=64,a=16,e=16" -layout NONE -ov -format ULMO "$dmg_path" >/dev/null
 rm -rf "$staging"
 
@@ -50,6 +61,7 @@ if [[ -n "${NOTARY_PROFILE:-}" ]]; then
     xcrun stapler staple "$app"
     rm -f "$zip_path"
     ditto -c -k --norsrc --noextattr --keepParent "$app" "$zip_path"
+    package_tar_xz
     spctl -a -vvv "$app" || true
     echo "Notarized and stapled:"
 else
@@ -59,14 +71,23 @@ else
     echo "  NOTARY_PROFILE=tailremote ./macos/release.sh"
 fi
 
-ls -lh "$dmg_path" "$zip_path"
+if [[ -f "$tar_xz_path" ]]; then
+    ls -lh "$dmg_path" "$zip_path" "$tar_xz_path"
+else
+    ls -lh "$dmg_path" "$zip_path"
+fi
 
 bin_bytes=$(stat -f%z "$app/Contents/MacOS/TailRemote")
 web_bytes=$(find "$app/Contents/Resources/Web" -type f -exec stat -f%z {} + | awk '{s+=$1} END {print s+0}')
 dmg_bytes=$(stat -f%z "$dmg_path")
-awk -v bin="$bin_bytes" -v web="$web_bytes" -v dmg="$dmg_bytes" 'BEGIN {
+xz_bytes=0
+if [[ -f "$tar_xz_path" ]]; then
+    xz_bytes=$(stat -f%z "$tar_xz_path")
+fi
+awk -v bin="$bin_bytes" -v web="$web_bytes" -v dmg="$dmg_bytes" -v xz="$xz_bytes" 'BEGIN {
     printf "Size ledger (macOS):\n"
     printf "  Binary:             %d B (%.1f KB)\n", bin, bin/1000
     printf "  Web assets:         %d B (%.1f KB)\n", web, web/1000
     printf "  Installer (.dmg):   %d B (%.1f KB)\n", dmg, dmg/1000
+    if (xz > 0) printf "  Updater (.tar.xz):  %d B (%.1f KB)\n", xz, xz/1000
 }'

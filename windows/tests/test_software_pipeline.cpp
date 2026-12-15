@@ -1,5 +1,5 @@
-#include "../host/CapturePolicy.h"
-#include "../host/Encoder.h"
+#include "../host/media/CapturePolicy.h"
+#include "../host/media/Encoder.h"
 
 #include <objbase.h>
 #include <windows.h>

@@ -76,10 +76,51 @@ const TOUCH_CURSORS = {
   },
 };
 
+export function createWeakNetworkDetector({ warmupTicks = 5, requiredStreak = 4 } = {}) {
+  let ticks = 0;
+  let streak = 0;
+  let triggered = false;
+  return {
+    reset() {
+      ticks = 0;
+      streak = 0;
+      triggered = false;
+    },
+    sample({ rttMs = null, lossPct = 0, pktsDelta = 0, framesDroppedDelta = 0, canTrigger = true } = {}) {
+      if (triggered) return { trigger: false, congested: false, streak };
+      ticks++;
+      if (ticks <= warmupTicks) {
+        streak = 0;
+        return { trigger: false, congested: false, streak: 0 };
+      }
+      const pkts = Number.isFinite(pktsDelta) ? pktsDelta : 0;
+      const loss = Number.isFinite(lossPct) ? lossPct : 0;
+      const rtt = Number.isFinite(rttMs) ? rttMs : null;
+      const dropped = Number.isFinite(framesDroppedDelta) ? framesDroppedDelta : 0;
+      const congested =
+        (pkts >= 20 && loss >= 5) ||
+        (rtt !== null && rtt >= 220 && pkts >= 10) ||
+        (dropped >= 5 && pkts >= 10);
+      if (congested) {
+        streak++;
+        if (streak >= requiredStreak) {
+          if (!canTrigger) return { trigger: false, congested: true, streak };
+          triggered = true;
+          return { trigger: true, congested: true, streak };
+        }
+        return { trigger: false, congested: true, streak };
+      }
+      streak = 0;
+      return { trigger: false, congested: false, streak: 0 };
+    },
+  };
+}
+
 export let hostUpdating = false;
 export let completedUpdateVersion = null;
 export let receiveHostUpdate;
 export let refreshHud;
+export let resetWeakNetworkDetector;
 export let showConnection;
 export let clearSlowConnect;
 export let startSlowConnectDiag;
@@ -115,6 +156,8 @@ export function initOverlay({
   let hudPath = '';
   let hudPathSession = null;
   let hudPathFetchedAt = 0;
+  const weakNet = createWeakNetworkDetector();
+  let weakNetSession = null;
   let lastAIDiag = null;
   let aiCopyResetTimer = null;
   let slowConnectTimer;
@@ -206,6 +249,11 @@ export function initOverlay({
     }
   }
 
+  resetWeakNetworkDetector = () => {
+    weakNet.reset();
+    weakNetSession = getCurrent() || null;
+  };
+
   refreshHud = () => {
     clearInterval(hudTimer);
     hudPrev = null;
@@ -224,10 +272,20 @@ export function initOverlay({
         setRevealRelayState('');
         hudPath = '';
         hudPathSession = null;
+        if (weakNetSession !== null) {
+          weakNet.reset();
+          weakNetSession = null;
+        }
         return;
+      }
+      if (session !== weakNetSession) {
+        weakNet.reset();
+        weakNetSession = session;
       }
       if (session.pc.connectionState === 'disconnected' || session.pc.connectionState === 'failed') {
         setRevealNetState('err');
+        weakNet.reset();
+        weakNetSession = null;
         return;
       }
       if (session.id) {
@@ -260,15 +318,19 @@ export function initOverlay({
         const bytes = videoIn.bytesReceived ?? 0;
         const recv = videoIn.packetsReceived ?? 0;
         const lost = videoIn.packetsLost ?? 0;
-        let mbps = null, lossPct = 0;
+        const dropped = videoIn.framesDropped ?? 0;
+        let mbps = null, lossPct = 0, pktsDelta = 0, framesDroppedDelta = 0, hasDelta = false;
         if (hudPrev && hudPrev.session === session && now > hudPrev.now) {
+          hasDelta = true;
           const dt = (now - hudPrev.now) / 1000;
           mbps = ((bytes - hudPrev.bytes) * 8) / (dt * 1e6);
           const dRecv = Math.max(0, recv - hudPrev.recv);
           const dLost = Math.max(0, lost - hudPrev.lost);
-          lossPct = dRecv + dLost > 0 ? (dLost * 100) / (dRecv + dLost) : 0;
+          pktsDelta = dRecv + dLost;
+          lossPct = pktsDelta > 0 ? (dLost * 100) / pktsDelta : 0;
+          framesDroppedDelta = Math.max(0, dropped - hudPrev.dropped);
         }
-        hudPrev = { session, now, bytes, recv, lost };
+        hudPrev = { session, now, bytes, recv, lost, dropped };
         const fps = Number.isFinite(videoIn.framesPerSecond) ? Math.round(videoIn.framesPerSecond) : null;
         const rtt = Number.isFinite(pair?.currentRoundTripTime) ? Math.round(pair.currentRoundTripTime * 1000) : null;
         const barState =
@@ -278,6 +340,32 @@ export function initOverlay({
               ? 'warn'
               : 'ok';
         setRevealNetState(barState);
+        if (hasDelta && session.pc.connectionState === 'connected') {
+          const prefs = getPrefs();
+          const transfer = getTransfer?.();
+          const canShow = Boolean(prefs && transfer && !transfer.hasActionToast?.());
+          const check = weakNet.sample({
+            rttMs: rtt,
+            lossPct,
+            pktsDelta,
+            framesDroppedDelta,
+            canTrigger: canShow,
+          });
+          if (check.trigger) {
+            if (!prefs.dataSaver) {
+              transfer.showToast(t('net.slowHint'), {
+                actionLabel: t('panel.dataSaver'),
+                onAction: () => {
+                  getPanels()?.setDataSaver?.(true);
+                  transfer.hideToast?.();
+                },
+                autoHideMs: 12000,
+              });
+            } else {
+              transfer.showToast(t('net.slowHintCheckRelay'), { autoHideMs: 10000 });
+            }
+          }
+        }
         if (!getPrefs()?.hud) return;
         const relayLabel = hudPath.startsWith('relay:') ? formatNetworkPath(hudPath) : null;
         const parts = [

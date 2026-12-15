@@ -2,6 +2,47 @@ import { api } from './api.js';
 import { applyDomI18n, t } from './i18n.js';
 
 const size = (width, height) => width + ' × ' + height;
+let displayModeVersion = 0;
+
+export function getDisplayModeVersion() {
+  return displayModeVersion;
+}
+
+function bumpDisplayModeVersion() {
+  displayModeVersion++;
+}
+
+export function viewerScreenSize() {
+  const doc = typeof document !== 'undefined' ? document : null;
+  const fsEl = doc?.fullscreenElement || null;
+  const win = typeof window !== 'undefined' ? window : null;
+  const isFullscreen =
+    Boolean(fsEl) ||
+    (typeof win?.matchMedia === 'function' &&
+      win.matchMedia('(display-mode: fullscreen)').matches &&
+      win.outerHeight > 0 &&
+      Math.abs(win.outerHeight - win.innerHeight) <= 2);
+  if (isFullscreen) {
+    const stageRect = doc?.getElementById('stage')?.getBoundingClientRect?.();
+    const rect = stageRect?.width > 0 && stageRect?.height > 0 ? stageRect : fsEl?.getBoundingClientRect?.();
+    if (rect?.width > 0 && rect?.height > 0) {
+      return { width: Math.round(rect.width), height: Math.round(rect.height) };
+    }
+    if (win?.innerWidth > 0 && win?.innerHeight > 0) {
+      return { width: Math.round(win.innerWidth), height: Math.round(win.innerHeight) };
+    }
+  }
+  return { width: Math.round(screen.width), height: Math.round(screen.height) };
+}
+
+export function viewerMatchTarget(platform, { hiDPI } = {}) {
+  const { width, height } = viewerScreenSize();
+  const dpr = Math.max(1, (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1);
+  if (platform === 'windows') {
+    return { width: Math.round(width * dpr), height: Math.round(height * dpr), hiDPI: false };
+  }
+  return { width, height, hiDPI: hiDPI ?? dpr >= 1.5 };
+}
 
 export function displayModeControls(content, id, onChange, initialHost) {
   const box = document.getElementById('displayMode').content.firstElementChild.cloneNode(true);
@@ -23,7 +64,7 @@ export function displayModeControls(content, id, onChange, initialHost) {
   let fallbackVirtual = false;
   const hostScale = () => (display && display.pixelWidth / display.width >= 1.5 ? '2' : '1');
   const matchScale = () => customScale ?? (window.devicePixelRatio >= 1.5 ? '2' : '1');
-  const target = (hiDPI = matchScale() === '2') => ({ width: screen.width, height: screen.height, hiDPI });
+  const target = (hiDPI = matchScale() === '2') => viewerMatchTarget('macos', { hiDPI });
   const supportsMode = (w, h, hiDPI) =>
     display.isVirtual ||
     !Array.isArray(display.modes) ||
@@ -78,9 +119,10 @@ export function displayModeControls(content, id, onChange, initialHost) {
   }
   async function refresh() {
     if (!active() || busy) return;
+    const version = getDisplayModeVersion();
     try {
       const host = await api('/api/status');
-      if (!active() || busy) return;
+      if (!active() || busy || version !== getDisplayModeVersion()) return;
       display = host.displays.find((item) => item.id === id);
       hasVirtual = host.displays.some((item) => item.isVirtual);
       if (!display) throw new Error(t('conn.displayGone'));
@@ -94,6 +136,7 @@ export function displayModeControls(content, id, onChange, initialHost) {
   }
   async function apply(action, nextScale) {
     if (!active() || busy) return;
+    bumpDisplayModeVersion();
     busy = box.disabled = true;
     fallbackVirtual = false;
     virtual.hidden = true;
@@ -113,6 +156,7 @@ export function displayModeControls(content, id, onChange, initialHost) {
             ? { width: display.width, height: display.height, hiDPI: nextScale === '2' }
             : target();
       display = await api(path, 'POST', body);
+      bumpDisplayModeVersion();
       if (active()) {
         if (action === 'scale') customScale = nextScale;
         if (action === 'restore') customScale = undefined;
@@ -148,6 +192,7 @@ export function displayModeControls(content, id, onChange, initialHost) {
   const { signal } = controller;
   window.addEventListener('focus', refresh, { signal });
   window.addEventListener('resize', render, { signal });
+  document.addEventListener('fullscreenchange', render, { signal });
   return () => controller.abort();
 }
 export function windowsDisplayModes(content, display, onChange, sessionID) {
@@ -164,7 +209,10 @@ export function windowsDisplayModes(content, display, onChange, sessionID) {
   const message = box.querySelector('[data-message]');
   const base = '/api/displays/' + encodeURIComponent(display.id);
   const sizeKey = (w,h) => w + ' × ' + h;
-  const target = () => [Math.round(screen.width * devicePixelRatio), Math.round(screen.height * devicePixelRatio)];
+  const target = () => {
+    const { width, height } = viewerMatchTarget('windows');
+    return [width, height];
+  };
   const controller = new AbortController();
   const active = () => !controller.signal.aborted && box.isConnected;
   const winModesCache = windowsDisplayModes._cache || (windowsDisplayModes._cache = new Map());
@@ -186,12 +234,13 @@ export function windowsDisplayModes(content, display, onChange, sessionID) {
   }
   async function apply(body) {
     if (!active() || busy) return;
+    bumpDisplayModeVersion();
     busy = box.disabled = true;
     message.hidden = true;
     try {
       display = await api(base + '/mode','POST',{...body,sessionID:sessionID()});
-      if (!active()) return;
-      render();
+      bumpDisplayModeVersion();
+      if (active()) render();
       await onChange(display,true);
     } catch (err) {
       if (!active()) return;
@@ -241,5 +290,6 @@ export function windowsDisplayModes(content, display, onChange, sessionID) {
     render();
   }).catch(err => { if (!active()) return; message.textContent=err.message; message.hidden=false;});
   window.addEventListener('resize', render, {signal:controller.signal});
+  document.addEventListener('fullscreenchange', render, {signal:controller.signal});
   return () => controller.abort();
 }

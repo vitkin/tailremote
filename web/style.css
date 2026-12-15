@@ -1651,6 +1651,15 @@ dialog select:hover {
   opacity: 0.55;
   color: var(--faint);
 }
+.panelActionBtn {
+  width: 100%;
+  margin-top: 8px;
+  padding: 7px 12px;
+  font-size: 13px;
+  font-weight: 540;
+  border-radius: 9px;
+  text-align: center;
+}
 .readings {
   font-size: 13px;
   margin: 8px 0;
