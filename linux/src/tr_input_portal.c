@@ -747,6 +747,15 @@ static void capture_region(struct tr_input_portal *in, struct ei_device *dev) {
                 ei_device_get_name(dev) ? ei_device_get_name(dev) : "(unnamed)",
                 ei_region_get_x(r), ei_region_get_y(r),
                 ei_region_get_width(r), ei_region_get_height(r));
+        for (uint32_t i = 1;; i++) {
+            struct ei_region *ri = ei_device_get_region(dev, i);
+            if (!ri) {
+                break;
+            }
+            fprintf(stderr, "[portal-input] device region[%u] raw %u,%u %ux%u\n", i,
+                    ei_region_get_x(ri), ei_region_get_y(ri),
+                    ei_region_get_width(ri), ei_region_get_height(ri));
+        }
     }
 }
 
@@ -1195,26 +1204,84 @@ static void portal_input_mouse_move(struct tr_input_portal *in, double norm_x,
         double mx = in->region_x, my = in->region_y;
         double mw = in->region_w, mh = in->region_h;
         if (in->has_region && in->tgt_known) {
-            double tx = (double)in->tgt_x, ty = (double)in->tgt_y;
-            double tw = (double)in->tgt_w, th = (double)in->tgt_h;
-            if (tx >= mx && ty >= my && tx + tw <= mx + mw && ty + th <= my + mh &&
-                (tw < mw || th < mh)) {
-                mx = tx; my = ty; mw = tw; mh = th;
+            struct ei_device *dev = in->abs_dev;
+            bool found_region = false;
+            /* Search all EIS regions exposed by libei for the device. On KWin/Wayland
+             * each output (eDP-1, DP-3, DP-5, ...) gets its own region; region 0 may be
+             * eDP-1, so we iterate all regions to find the one whose rectangle contains
+             * the target output rect. */
+            for (uint32_t i = 0; ; i++) {
+                struct ei_region *r = ei_device_get_region(dev, i);
+                if (!r) break;
+                double rx = (double)ei_region_get_x(r);
+                double ry = (double)ei_region_get_y(r);
+                double rw = (double)ei_region_get_width(r);
+                double rh = (double)ei_region_get_height(r);
+                double tx = (double)in->tgt_x, ty = (double)in->tgt_y;
+                double tw = (double)in->tgt_w, th = (double)in->tgt_h;
+                if (tx >= rx && ty >= ry && tx + tw <= rx + rw && ty + th <= ry + rh) {
+                    mx = rx; my = ry; mw = rw; mh = rh;
+                    found_region = true;
+                    break;
+                }
             }
-        }
-        double ax, ay;
-        if (in->has_region && mw > 0 && mh > 0) {
-            ax = mx + norm_x * mw;
-            ay = my + norm_y * mh;
+            double ax, ay;
+            if (found_region) {
+                /* Target rect lies inside this region; map normalized coordinates directly
+                 * onto the target output. */
+                double tx = (double)in->tgt_x, ty = (double)in->tgt_y;
+                double tw = (double)in->tgt_w, th = (double)in->tgt_h;
+                ax = tx + norm_x * tw;
+                ay = ty + norm_y * th;
+                if (!in->has_last) {
+                    fprintf(stderr,
+                            "[portal-input] abs-pointer target=%s rect=%d,%d %dx%d "
+                            "region=%d,%d %dx%d -> ax,ay=%.1f,%.1f\n",
+                            in->target_name[0] ? in->target_name : "(unknown)",
+                            in->tgt_x, in->tgt_y, in->tgt_w, in->tgt_h,
+                            (int)mx, (int)my, (int)mw, (int)mh, ax, ay);
+                }
+            } else {
+                /* Fall back to the previous behaviour: use region 0's rect, then map
+                 * normalized coords across it. */
+                double tx = (double)in->tgt_x, ty = (double)in->tgt_y;
+                double tw = (double)in->tgt_w, th = (double)in->tgt_h;
+                if (tx >= mx && ty >= my && tx + tw <= mx + mw && ty + th <= my + mh &&
+                    (tw < mw || th < mh)) {
+                    mx = tx; my = ty; mw = tw; mh = th;
+                }
+                ax = mx + norm_x * mw;
+                ay = my + norm_y * mh;
+                if (!in->has_last) {
+                    fprintf(stderr,
+                            "[portal-input] abs-pointer WARNING no region contains "
+                            "target=%s rect=%d,%d %dx%d; mapping across region 0 "
+                            "%d,%d %dx%d -> ax,ay=%.1f,%.1f\n",
+                            in->target_name[0] ? in->target_name : "(unknown)",
+                            in->tgt_x, in->tgt_y, in->tgt_w, in->tgt_h,
+                            (int)mx, (int)my, (int)mw, (int)mh, ax, ay);
+                }
+            }
+            ei_device_pointer_motion_absolute(in->abs_dev, ax, ay);
+            ei_device_frame(in->abs_dev, ei_now(in->ei));
+            in->last_norm_x = norm_x;
+            in->last_norm_y = norm_y;
+            in->has_last    = true;
         } else {
-            ax = norm_x * 1920.0;
-            ay = norm_y * 1080.0;
+            double ax, ay;
+            if (in->has_region && mw > 0 && mh > 0) {
+                ax = mx + norm_x * mw;
+                ay = my + norm_y * mh;
+            } else {
+                ax = norm_x * 1920.0;
+                ay = norm_y * 1080.0;
+            }
+            ei_device_pointer_motion_absolute(in->abs_dev, ax, ay);
+            ei_device_frame(in->abs_dev, ei_now(in->ei));
+            in->last_norm_x = norm_x;
+            in->last_norm_y = norm_y;
+            in->has_last    = true;
         }
-        ei_device_pointer_motion_absolute(in->abs_dev, ax, ay);
-        ei_device_frame(in->abs_dev, ei_now(in->ei));
-        in->last_norm_x = norm_x;
-        in->last_norm_y = norm_y;
-        in->has_last    = true;
     } else if (in->ei && in->rel_dev) {
         if (!in->tgt_enumerated) {
             portal_enumerate_target(in);
