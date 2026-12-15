@@ -1,6 +1,6 @@
 # KDE Plasma capture backend plan
 
-Status: Phase 0+1+2+3 implemented and verified on Kubuntu 26.04 (2026-12-14); display switching via per-display portal restore tokens verified (tag `v2.0.0+kde6`); portal input region targeting fix verified live (tag `v2.0.0+kde7`); upstream `main` (v2.1.0+) merged into the fork (tag `v2.1.0+kde1`, merge `f22f3f7`) — KDE live re-verification pending.
+Status: Phase 0+1+2+3 implemented and verified on Kubuntu 26.04 (2026-12-14); display switching via per-display portal restore tokens verified (tag `v2.0.0+kde6`); portal input region targeting fix verified live (tag `v2.0.0+kde7`); upstream `main` (v2.1.0+) merged (tag `v2.1.0+kde1`, merge `f22f3f7`) with wrong-output token self-heal (`v2.1.0+kde2`), input-follows-actual-display (`v2.1.0+kde3`) and dialog re-prompt (`v2.1.0+kde4`) — all live-verified 2026-12-15.
 Target: Kubuntu 26.04, KDE Plasma 6.6 Wayland, xdg-desktop-portal 1.21, PipeWire 1.6.
 
 ## Verified on the target system
@@ -179,9 +179,13 @@ Consequence: capture must be rewritten as a ScreenCast-portal + PipeWire backend
   mismatches discard the token (kde2), dialog-pick mismatches re-prompt
   tokenless immediately, up to 3 dialog picks per bring-up, then accept;
   cancelling the dialog aborts. Pacstall `2.1.0+kde4-pacstall1`
-  installed, `dpkg -V` clean, service restarted. Live re-verification
-  pending (test: delete a per-display token, pick wrong output first,
-  expect an immediate second dialog).
+  installed, `dpkg -V` clean, service restarted.
+  **Live-verified 2026-12-15**: with all `portal-restore-token.*` files
+  removed, first selection of each display showed the thumbnail dialog
+  and minted that display's token (eDP-1 19:40:28, DP-5 19:40:43, DP-3
+  19:40:57 — each `stream is <requested>`); re-selecting a display then
+  connected silently via its cached token (`using restore token cached
+  for …`), no dialog. This is the intended behavior.
 - Not yet done: virtual displays (host-model change), DPMS wake.
 
 ## Architecture
