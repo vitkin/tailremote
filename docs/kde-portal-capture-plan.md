@@ -1,6 +1,6 @@
 # KDE Plasma capture backend plan
 
-Status: Phase 0+1+2+3 implemented and verified on Kubuntu 26.04 (2026-12-14); display switching via per-display portal restore tokens verified (tag `v2.0.0+kde6`); portal input region targeting fix verified live (tag `v2.0.0+kde7`); upstream `main` (v2.1.0+) merged (tag `v2.1.0+kde1`, merge `f22f3f7`) with wrong-output token self-heal (`v2.1.0+kde2`), input-follows-actual-display (`v2.1.0+kde3`) and dialog re-prompt (`v2.1.0+kde4`) — all live-verified 2026-12-15.
+Status: Phase 0+1+2+3 implemented and verified on Kubuntu 26.04 (2026-12-14); display switching via per-display portal restore tokens verified (tag `v2.0.0+kde6`); portal input region targeting fix verified live (tag `v2.0.0+kde7`); upstream `main` (v2.1.0+) merged (tag `v2.1.0+kde1`, merge `f22f3f7`) with wrong-output token self-heal (`v2.1.0+kde2`), input-follows-actual-display (`v2.1.0+kde3`) and dialog re-prompt (`v2.1.0+kde4`) — all live-verified 2026-12-15; virtual displays via a long-lived portal keeper session + DPMS wake (`v2.1.0+kde5`) live-verified 2026-12-15.
 Target: Kubuntu 26.04, KDE Plasma 6.6 Wayland, xdg-desktop-portal 1.21, PipeWire 1.6.
 
 ## Verified on the target system
@@ -186,7 +186,32 @@ Consequence: capture must be rewritten as a ScreenCast-portal + PipeWire backend
   19:40:57 — each `stream is <requested>`); re-selecting a display then
   connected silently via its cached token (`using restore token cached
   for …`), no dialog. This is the intended behavior.
-- Not yet done: virtual displays (host-model change), DPMS wake.
+- Virtual displays + DPMS wake (`v2.1.0+kde5`, commit `c13a556`):
+  KWin's portal `VIRTUAL` source creates a real `wl_output`
+  (`Virtual-virtual-xdp-kde-`, 1920x1080 fixed) for the lifetime of its
+  ScreenCast session. The portal backend keeps one long-lived "keeper"
+  VIRTUAL session owning that output; `tr_capture_ensure_headless` starts
+  it (polling enumeration for the new `Virtual-*` output, now reported
+  with `headless=true` so status shows `isVirtual`), captures on the
+  virtual display fan out from the keeper's PipeWire node via their own
+  `OpenPipeWireRemote` calls, and `tr_capture_remove_headless` closes the
+  keeper (the output disappears). Limitations: KWin fixes the size at
+  1920x1080 (requested geometry is advisory; a mode POST while the keeper
+  runs is a no-op), and the keeper cursor is always embedded. DPMS wake:
+  capture start calls `org.freedesktop.ScreenSaver.SimulateUserActivity`
+  (KWin owns that service) so idle-powered-off outputs come back before
+  the first frames. Pacstall `2.1.0+kde5-pacstall1` installed,
+  `dpkg -V` clean, service restarted.
+  **Live-verified 2026-12-15**: capture-API harness against the built
+  objects — ensure created the output (`headless=1` @5760,60), two
+  sequential captures streamed frames from the keeper node (DMA-BUF
+  negotiated), remove deleted the output; installed service — `POST
+  /api/displays` created it (`isVirtual:true`, visible to
+  `kscreen-doctor`), `DELETE /api/displays/<id>` removed it, no wake
+  errors in the journal. A full viewer session on the virtual display
+  (stream + EIS input) still deserves a manual check; input targeting
+  reuses the kde3 actual-display sync because the keeper output is a
+  real `wl_output` rect.
 
 ## Architecture
 
@@ -222,9 +247,7 @@ CMake:
 - `zxdg_output_manager_v1` for output name (`DP-1`, `eDP-1`, ...) and logical position (`logical_x/y`).
 - Fill `tr_display_t`: `id` = `name`, `name` = description/model, `x/y` = logical position, `width/height` = physical mode, `refresh_hz`, `scale`, `headless=false`, `primary` = best effort (first output at 0,0 or first output; KScreen primary is not exposed by xdg-output; optional `kscreen-doctor` subprocess if accurate primary is required).
 - Resolve the compositor socket when running as a systemd user service: use `WAYLAND_DISPLAY`, else first `/run/user/<uid>/wayland-*`; ensure `XDG_RUNTIME_DIR` is set. Same for `DBUS_SESSION_BUS_ADDRESS` (else `unix:path=/run/user/<uid>/bus`).
-- `tr_capture_ensure_headless()` / `tr_capture_remove_headless()`: portal has no independent virtual-output API.
-  - Phase 1: return `-1` with a logged message ("Virtual displays are not supported by the KDE portal backend yet"). Host `/api/displays` POST surfaces a 500; status/list endpoints still work with physical monitors.
-  - Phase 2 (deferred): KWin exposes `VIRTUAL` source type, but the virtual output exists only for the lifetime of a ScreenCast session, cannot be targeted by a second session, and its resolution is not selectable through the portal. Supporting it needs host-model changes (one long-lived virtual-source session re-used/fan-out by capture sessions), not just a backend swap. Note this limitation explicitly in the KDE UI/docs.
+- `tr_capture_ensure_headless()` / `tr_capture_remove_headless()` (implemented in kde5): one long-lived keeper `VIRTUAL` ScreenCast session owns the virtual output; captures on it fan out from the keeper's PipeWire node (`OpenPipeWireRemote` per capture). KWin fixes the size at 1920x1080 and the keeper cursor is always embedded; removing the headless display closes the keeper session.
 
 ### 2. Portal session handshake (DBus)
 
