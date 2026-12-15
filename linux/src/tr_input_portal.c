@@ -21,6 +21,9 @@
 #include "tr_input_backend.h"
 #include "tr_input_keys.h"
 #include "tr_input_textmap.h"
+#ifdef TAILREMOTE_HAS_XKBCOMMON
+#include <xkbcommon/xkbcommon.h>
+#endif
 #include "xdg-output-unstable-v1-client-protocol.h"
 
 #include <errno.h>
@@ -52,6 +55,19 @@
 #define PORTAL_DEV_POINTER  2u
 
 #define TR_MAX_OUTPUTS 16
+
+#ifdef TAILREMOTE_HAS_XKBCOMMON
+/* One typable text result: either a direct (keycode, mods) tap, or a
+ * dead-key tap followed by a base-key tap that composes into text.
+ * Keycodes are evdev; mods are xkb modifier masks (Shift/Mod3/Mod5 bits). */
+struct xkb_tap_entry {
+    char     text[8];        /* UTF-8 result (NUL-terminated) */
+    uint32_t keycode;        /* base key evdev code */
+    uint32_t mods;           /* base modifiers mask */
+    uint32_t dead_keycode;   /* 0 = direct tap only */
+    uint32_t dead_mods;
+};
+#endif
 
 struct tr_input_portal {
     pthread_mutex_t lock; /* serializes all libei + inhibit sd-bus calls */
@@ -93,6 +109,17 @@ struct tr_input_portal {
 
     uint32_t held_buttons;      /* bitmask by DOM button_index (0..4) */
     uint64_t pressed_keys[4];   /* bitset for Linux evdev keycodes 0..255 */
+
+#ifdef TAILREMOTE_HAS_XKBCOMMON
+    /* Receiver keymap (ei_device_keyboard_get_keymap) driving soft-keyboard
+     * text: entries map UTF-8 text to (keycode, modifier mask) taps. */
+    struct xkb_context *xkb_ctx;
+    struct xkb_keymap  *xkb_map;
+    struct xkb_tap_entry *xkb_entries;
+    size_t              xkb_nentries;
+    uint32_t            xkb_mod_bits[3]; /* Shift, Mod5, Mod3 mask bits (0 = absent) */
+    uint32_t            xkb_mod_key[3];  /* evdev keycode pressing each bit */
+#endif
 
     /* Idle inhibit via org.freedesktop.ScreenSaver on its own connection */
     sd_bus  *inhibit_bus;
@@ -821,6 +848,346 @@ static bool is_stored_device(struct tr_input_portal *in, struct ei_device *dev) 
                    dev == in->btn_dev || dev == in->scroll_dev);
 }
 
+#ifdef TAILREMOTE_HAS_XKBCOMMON
+/* Receiver-keymap-driven text input.
+ *
+ * KWin attaches its session keymap to the EIS keyboard device (readable via
+ * ei_device_keyboard_get_keymap()). EIS itself only carries evdev keycodes,
+ * so we index that keymap into typable taps: for every (keycode, level) we
+ * record the required Shift/Mod3/Mod5 mask (xkb_keymap_key_get_mods_for_level)
+ * and the UTF-8 text it produces, plus dead-key compositions found by
+ * simulating an xkb_state (dead tap, then base key). At type time we simply
+ * replay the recorded taps, which follows whatever layout the host session
+ * is actually using. */
+static bool xkb_is_dead_keysym(xkb_keysym_t sym) {
+    return (sym >= 0xfe50 && sym <= 0xfe6f) || /* dead_grave..dead_currency */
+           (sym >= 0xfe80 && sym <= 0xfe8d) || /* dead vowels/schwa/greek */
+           (sym >= 0xfe90 && sym <= 0xfe93);   /* German T3 extra dead keys */
+}
+
+static unsigned xkb_popcount32(uint32_t v) {
+    unsigned n = 0;
+    while (v) {
+        n += (unsigned)(v & 1u);
+        v >>= 1;
+    }
+    return n;
+}
+
+/* Pick the modifier mask (restricted to allowed bits) that reaches level,
+ * preferring the fewest pressed modifiers. */
+static bool xkb_choose_mask(struct xkb_keymap *map, xkb_keycode_t kc,
+                            xkb_level_index_t level, uint32_t allowed,
+                            uint32_t *out) {
+    xkb_mod_mask_t masks[8];
+    size_t n = xkb_keymap_key_get_mods_for_level(map, kc, 0, level, masks, 8);
+    bool found = false;
+    unsigned best = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t m = (uint32_t)masks[i];
+        if ((m & ~allowed) != 0) {
+            continue;
+        }
+        unsigned pc = xkb_popcount32(m);
+        if (!found || pc < best) {
+            *out = m;
+            best = pc;
+            found = true;
+        }
+    }
+    return found;
+}
+
+/* Find an evdev key whose press activates the given modifier in this
+ * keymap (preferred candidates first, then a full scan). */
+static uint32_t xkb_find_mod_key(struct xkb_keymap *map, xkb_mod_index_t modidx,
+                                 const uint32_t *preferred, size_t npref) {
+    for (size_t i = 0; i < npref; i++) {
+        struct xkb_state *st = xkb_state_new(map);
+        if (!st) {
+            return 0;
+        }
+        xkb_state_update_key(st, (xkb_keycode_t)(preferred[i] + 8), XKB_KEY_DOWN);
+        int active = xkb_state_mod_index_is_active(st, modidx, XKB_STATE_MODS_DEPRESSED);
+        xkb_state_unref(st);
+        if (active == 1) {
+            return preferred[i];
+        }
+    }
+    xkb_keycode_t lo = xkb_keymap_min_keycode(map);
+    xkb_keycode_t hi = xkb_keymap_max_keycode(map);
+    for (xkb_keycode_t kc = lo; kc <= hi; kc++) {
+        if (kc < 8 || kc - 8 > 255) {
+            continue;
+        }
+        struct xkb_state *st = xkb_state_new(map);
+        if (!st) {
+            continue;
+        }
+        xkb_state_update_key(st, kc, XKB_KEY_DOWN);
+        int active = xkb_state_mod_index_is_active(st, modidx, XKB_STATE_MODS_DEPRESSED);
+        xkb_state_unref(st);
+        if (active == 1) {
+            return (uint32_t)(kc - 8);
+        }
+    }
+    return 0;
+}
+
+struct xkb_dead_cand {
+    uint32_t keycode;
+    uint32_t mods;
+};
+
+static bool xkb_entry_exists(const struct tr_input_portal *in, const char *text) {
+    for (size_t i = 0; i < in->xkb_nentries; i++) {
+        if (strcmp(in->xkb_entries[i].text, text) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool xkb_entries_reserve(struct tr_input_portal *in, size_t *cap) {
+    if (in->xkb_nentries < *cap) {
+        return true;
+    }
+    size_t ncap = *cap ? *cap * 2 : 256;
+    struct xkb_tap_entry *ne = realloc(in->xkb_entries, ncap * sizeof(*ne));
+    if (!ne) {
+        return false;
+    }
+    in->xkb_entries = ne;
+    *cap = ncap;
+    return true;
+}
+
+/* (Re)build the tap index from the receiver's keymap. Lock held. */
+static void portal_input_xkb_load(struct tr_input_portal *in) {
+    if (!in->kbd_dev) {
+        return;
+    }
+    struct ei_keymap *km = ei_device_keyboard_get_keymap(in->kbd_dev);
+    if (!km || ei_keymap_get_type(km) != EI_KEYMAP_TYPE_XKB) {
+        return;
+    }
+    int fd = ei_keymap_get_fd(km);
+    size_t size = ei_keymap_get_size(km);
+    if (fd < 0 || size == 0 || size > (4u << 20)) {
+        return;
+    }
+    char *buf = malloc(size + 1);
+    if (!buf) {
+        return;
+    }
+    size_t got = 0;
+    while (got < size) {
+        ssize_t n = pread(fd, buf + got, size - got, (off_t)got);
+        if (n <= 0) {
+            free(buf);
+            return;
+        }
+        got += (size_t)n;
+    }
+    buf[size] = '\0';
+
+    if (!in->xkb_ctx) {
+        in->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+        if (!in->xkb_ctx) {
+            free(buf);
+            return;
+        }
+    }
+    struct xkb_keymap *map = xkb_keymap_new_from_buffer(
+        in->xkb_ctx, buf, size, XKB_KEYMAP_FORMAT_TEXT_V1,
+        XKB_KEYMAP_COMPILE_NO_FLAGS);
+    free(buf);
+    if (!map) {
+        fprintf(stderr, "[portal-input] failed to parse receiver keymap\n");
+        return;
+    }
+
+    /* Replace any previous index. */
+    free(in->xkb_entries);
+    in->xkb_entries = NULL;
+    in->xkb_nentries = 0;
+    if (in->xkb_map) {
+        xkb_keymap_unref(in->xkb_map);
+    }
+    in->xkb_map = map;
+
+    /* Modifier bits we are willing to synthesize: Shift, Mod5 (Level3),
+     * Mod3 (Level5), in that order (xkb_mod_bits/xkb_mod_key slots 0..2). */
+    static const char *const k_mod_names[3] = {"Shift", "Mod5", "Mod3"};
+    static const uint32_t k_mod_pref[3][3] = {
+        {42, 54, 0},   /* Shift: LShift, RShift */
+        {100, 84, 0},  /* Mod5: RAlt, then the LVL3 fake key (xkb 92) */
+        {195, 126, 0}, /* Mod3: the LVL5 fake key (xkb 203), then RMeta */
+    };
+    uint32_t allowed = 0;
+    for (int i = 0; i < 3; i++) {
+        xkb_mod_index_t idx = xkb_keymap_mod_get_index(map, k_mod_names[i]);
+        if (idx == XKB_MOD_INVALID) {
+            in->xkb_mod_bits[i] = 0;
+            in->xkb_mod_key[i] = 0;
+            continue;
+        }
+        in->xkb_mod_bits[i] = 1u << idx;
+        allowed |= in->xkb_mod_bits[i];
+        in->xkb_mod_key[i] = xkb_find_mod_key(map, idx, k_mod_pref[i], 3);
+    }
+
+    size_t cap = 0;
+    struct xkb_dead_cand *dead = NULL;
+    size_t ndead = 0, dead_cap = 0;
+
+    xkb_keycode_t lo = xkb_keymap_min_keycode(map);
+    xkb_keycode_t hi = xkb_keymap_max_keycode(map);
+    for (xkb_keycode_t kc = lo; kc <= hi; kc++) {
+        if (kc < 8 || kc - 8 > 255) {
+            continue;
+        }
+        xkb_level_index_t levels = xkb_keymap_num_levels_for_key(map, kc, 0);
+        if (levels > 8) {
+            levels = 8;
+        }
+        for (xkb_level_index_t level = 0; level < levels; level++) {
+            const xkb_keysym_t *syms = NULL;
+            int nsyms = xkb_keymap_key_get_syms_by_level(map, kc, 0, level, &syms);
+            for (int si = 0; si < nsyms; si++) {
+                xkb_keysym_t sym = syms[si];
+                uint32_t mods = 0;
+                if (xkb_is_dead_keysym(sym)) {
+                    if (!xkb_choose_mask(map, kc, level, allowed, &mods)) {
+                        continue;
+                    }
+                    bool dup = false;
+                    for (size_t di = 0; di < ndead; di++) {
+                        if (dead[di].keycode == (uint32_t)(kc - 8) &&
+                            dead[di].mods == mods) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        if (ndead == dead_cap) {
+                            size_t ncap = dead_cap ? dead_cap * 2 : 32;
+                            struct xkb_dead_cand *nd =
+                                realloc(dead, ncap * sizeof(*nd));
+                            if (!nd) {
+                                break;
+                            }
+                            dead = nd;
+                            dead_cap = ncap;
+                        }
+                        dead[ndead].keycode = (uint32_t)(kc - 8);
+                        dead[ndead].mods = mods;
+                        ndead++;
+                    }
+                    continue;
+                }
+                char text[8];
+                int len = xkb_keysym_to_utf8(sym, text, sizeof(text));
+                if (len <= 0 || len >= (int)sizeof(text)) {
+                    continue;
+                }
+                text[len] = '\0';
+                if (xkb_entry_exists(in, text)) {
+                    continue;
+                }
+                if (!xkb_choose_mask(map, kc, level, allowed, &mods)) {
+                    continue;
+                }
+                if (!xkb_entries_reserve(in, &cap)) {
+                    break;
+                }
+                struct xkb_tap_entry *e = &in->xkb_entries[in->xkb_nentries++];
+                memset(e, 0, sizeof(*e));
+                memcpy(e->text, text, (size_t)len + 1);
+                e->keycode = (uint32_t)(kc - 8);
+                e->mods = mods;
+            }
+        }
+    }
+
+    /* Dead-key compositions: simulate dead tap + each direct base tap in a
+     * fresh xkb_state and keep whatever text comes out (if not direct). */
+    size_t n_direct = in->xkb_nentries;
+    for (size_t di = 0; di < ndead; di++) {
+        for (size_t bi = 0; bi < n_direct; bi++) {
+            struct xkb_tap_entry base = in->xkb_entries[bi];
+            struct xkb_state *st = xkb_state_new(map);
+            if (!st) {
+                continue;
+            }
+            xkb_state_update_mask(st, dead[di].mods, 0, 0, 0, 0, 0);
+            xkb_state_update_key(st, (xkb_keycode_t)(dead[di].keycode + 8),
+                                 XKB_KEY_DOWN);
+            xkb_state_update_key(st, (xkb_keycode_t)(dead[di].keycode + 8),
+                                 XKB_KEY_UP);
+            xkb_state_update_mask(st, base.mods, 0, 0, 0, 0, 0);
+            char text[8];
+            int n = xkb_state_key_get_utf8(st, (xkb_keycode_t)(base.keycode + 8),
+                                           text, sizeof(text));
+            xkb_state_unref(st);
+            if (n <= 0 || n >= (int)sizeof(text)) {
+                continue;
+            }
+            text[n] = '\0';
+            if (xkb_entry_exists(in, text)) {
+                continue;
+            }
+            if (!xkb_entries_reserve(in, &cap)) {
+                break;
+            }
+            struct xkb_tap_entry *e = &in->xkb_entries[in->xkb_nentries++];
+            memset(e, 0, sizeof(*e));
+            memcpy(e->text, text, (size_t)n + 1);
+            e->keycode = base.keycode;
+            e->mods = base.mods;
+            e->dead_keycode = dead[di].keycode;
+            e->dead_mods = dead[di].mods;
+        }
+    }
+    free(dead);
+
+    fprintf(stderr,
+            "[portal-input] loaded receiver keymap for text input: %zu taps "
+            "(%zu dead-key compositions)\n",
+            in->xkb_nentries, in->xkb_nentries - n_direct);
+}
+
+/* Replay one tap: press needed level modifiers (unless already held),
+ * tap the key, release what we pressed. Lock held. */
+static void portal_input_xkb_tap(struct tr_input_portal *in, uint32_t keycode,
+                                 uint32_t mods) {
+    uint32_t pressed[3];
+    int npressed = 0;
+    for (int i = 0; i < 3; i++) {
+        if (in->xkb_mod_bits[i] == 0 || (mods & in->xkb_mod_bits[i]) == 0) {
+            continue;
+        }
+        uint32_t mk = in->xkb_mod_key[i];
+        if (mk == 0 || tr_keys_bitset_get(in->pressed_keys, mk)) {
+            continue;
+        }
+        if (i == 0 && (tr_keys_bitset_get(in->pressed_keys, TR_KEY_LEFTSHIFT) ||
+                       tr_keys_bitset_get(in->pressed_keys, TR_KEY_RIGHTSHIFT))) {
+            continue;
+        }
+        tr_keys_bitset_set(in->pressed_keys, mk, true);
+        ei_device_keyboard_key(in->kbd_dev, mk, true);
+        pressed[npressed++] = mk;
+    }
+    ei_device_keyboard_key(in->kbd_dev, keycode, true);
+    ei_device_keyboard_key(in->kbd_dev, keycode, false);
+    for (int i = npressed - 1; i >= 0; i--) {
+        tr_keys_bitset_set(in->pressed_keys, pressed[i], false);
+        ei_device_keyboard_key(in->kbd_dev, pressed[i], false);
+    }
+}
+#endif /* TAILREMOTE_HAS_XKBCOMMON */
+
 /* Returns false when the ei loop should exit (disconnect). Lock held. */
 static bool handle_ei_event(struct tr_input_portal *in, struct ei_event *event) {
     enum ei_event_type type = ei_event_get_type(event);
@@ -873,6 +1240,11 @@ static bool handle_ei_event(struct tr_input_portal *in, struct ei_event *event) 
             in->ready = true;
             fprintf(stderr, "[portal-input] device resumed, emulation started: %s\n",
                     ei_device_get_name(dev) ? ei_device_get_name(dev) : "(unnamed)");
+#ifdef TAILREMOTE_HAS_XKBCOMMON
+            if (dev == in->kbd_dev) {
+                portal_input_xkb_load(in);
+            }
+#endif
         }
         break;
     }
@@ -1181,6 +1553,20 @@ static void portal_input_destroy(struct tr_input_portal *in) {
     }
     pthread_mutex_unlock(&in->lock);
 
+#ifdef TAILREMOTE_HAS_XKBCOMMON
+    free(in->xkb_entries);
+    in->xkb_entries = NULL;
+    in->xkb_nentries = 0;
+    if (in->xkb_map) {
+        xkb_keymap_unref(in->xkb_map);
+        in->xkb_map = NULL;
+    }
+    if (in->xkb_ctx) {
+        xkb_context_unref(in->xkb_ctx);
+        in->xkb_ctx = NULL;
+    }
+#endif
+
     pthread_mutex_destroy(&in->lock);
     free(in);
 }
@@ -1380,6 +1766,11 @@ static void portal_input_text(struct tr_input_portal *in, const char *text) {
     }
     pthread_mutex_lock(&in->lock);
     if (in->ei && in->kbd_dev) {
+#ifdef TAILREMOTE_HAS_XKBCOMMON
+        if (in->xkb_nentries == 0) {
+            portal_input_xkb_load(in);
+        }
+#endif
         int skipped = 0;
         const char *p = text;
         while (*p) {
@@ -1388,6 +1779,53 @@ static void portal_input_text(struct tr_input_portal *in, const char *text) {
                 skipped++;
                 continue;
             }
+#ifdef TAILREMOTE_HAS_XKBCOMMON
+            if (in->xkb_nentries > 0) {
+                /* Keymap path: encode the codepoint (Enter's keysym text is
+                 * "\r", so normalize '\n' to '\r') and replay its tap. */
+                char utf8[8];
+                uint32_t u = (cp == '\n') ? '\r' : (uint32_t)cp;
+                int len = 0;
+                if (u < 0x80) {
+                    utf8[len++] = (char)u;
+                } else if (u < 0x800) {
+                    utf8[len++] = (char)(0xC0 | (u >> 6));
+                    utf8[len++] = (char)(0x80 | (u & 0x3F));
+                } else if (u < 0x10000) {
+                    utf8[len++] = (char)(0xE0 | (u >> 12));
+                    utf8[len++] = (char)(0x80 | ((u >> 6) & 0x3F));
+                    utf8[len++] = (char)(0x80 | (u & 0x3F));
+                } else {
+                    utf8[len++] = (char)(0xF0 | (u >> 18));
+                    utf8[len++] = (char)(0x80 | ((u >> 12) & 0x3F));
+                    utf8[len++] = (char)(0x80 | ((u >> 6) & 0x3F));
+                    utf8[len++] = (char)(0x80 | (u & 0x3F));
+                }
+                utf8[len] = '\0';
+                const struct xkb_tap_entry *hit = NULL;
+                for (size_t i = 0; i < in->xkb_nentries; i++) {
+                    if (strcmp(in->xkb_entries[i].text, utf8) == 0) {
+                        hit = &in->xkb_entries[i];
+                        break;
+                    }
+                }
+                if (!hit) {
+                    /* Not present in the receiver layout at any level
+                     * (e.g. emoji on a Latin layout): cannot be typed by
+                     * taps; fall through to skip, not the US table (which
+                     * would type a wrong character on a non-US layout). */
+                    skipped++;
+                    continue;
+                }
+                if (hit->dead_keycode != 0) {
+                    portal_input_xkb_tap(in, hit->dead_keycode, hit->dead_mods);
+                }
+                portal_input_xkb_tap(in, hit->keycode, hit->mods);
+                ei_device_frame(in->kbd_dev, ei_now(in->ei));
+                continue;
+            }
+#endif
+            /* Fallback (no receiver keymap): hardcoded US layout taps. */
             bool shift = false;
             uint32_t kc = tr_text_char_to_evdev((uint32_t)cp, &shift);
             if (kc == 0) {
@@ -1410,10 +1848,19 @@ static void portal_input_text(struct tr_input_portal *in, const char *text) {
             ei_device_frame(in->kbd_dev, ei_now(in->ei));
         }
         if (skipped > 0) {
+#ifdef TAILREMOTE_HAS_XKBCOMMON
+            fprintf(stderr,
+                    "[portal-input] skipped %d unsupported character(s) in text input "
+                    "(%s)\n",
+                    skipped,
+                    in->xkb_nentries > 0 ? "not in receiver keymap"
+                                         : "US layout only");
+#else
             fprintf(stderr,
                     "[portal-input] skipped %d unsupported character(s) in text input "
                     "(US layout only)\n",
                     skipped);
+#endif
         }
     }
     pthread_mutex_unlock(&in->lock);
