@@ -1733,6 +1733,13 @@ static bool portal_stream_wrong_output(tr_capture_t *cap) {
            strcmp(cap->actual_display_id, cap->display_id) != 0;
 }
 
+/* True when the stream's identified output differs from the requested
+ * display, however it was selected (restore token or dialog pick). */
+static bool portal_stream_mismatched(tr_capture_t *cap) {
+    return cap->display_id[0] != '\0' && cap->actual_display_id[0] != '\0' &&
+           strcmp(cap->actual_display_id, cap->display_id) != 0;
+}
+
 static int portal_begin_stream(tr_capture_t *cap, bool want_cursor) {
     bool skip_token = atomic_exchange(&cap->restore_token_skip_once, false);
     int  rc         = portal_open_session(&cap->ps, &cap->stop_req, want_cursor,
@@ -1753,21 +1760,47 @@ static int portal_begin_stream(tr_capture_t *cap, bool want_cursor) {
         }
         return rc;
     }
-    portal_identify_stream(cap);
-    if (portal_stream_wrong_output(cap)) {
-        /* The token cached for the requested display streamed a different
-         * output. Discard it (otherwise every later request for that
-         * display silently reuses the bad token) and retry tokenless so
-         * the user picks the requested output in the dialog once; the
-         * retry sends no token, so a dialog pick that still differs is
-         * accepted as-is instead of looping. */
+    /* Wrong-output handling, looped with a bound:
+     * - token-sent mismatch: the token cached for the requested display
+     *   demonstrably streams a different output; discard it (otherwise
+     *   every later request silently reuses it) and retry tokenless.
+     * - dialog-pick mismatch: the user confirmed the wrong thumbnail
+     *   (the dialog defaults to another output and the viewer's choice
+     *   cannot be passed through the portal). Re-prompt immediately
+     *   instead of accepting the wrong output and forcing the user to
+     *   re-select the display in the viewer: up to 3 dialog picks per
+     *   bring-up, then accept as-is. Cancelling the dialog aborts the
+     *   bring-up, so the loop cannot trap the user. Picks that stream
+     *   a different output still file their (valid) token under the
+     *   actual display in portal_identify_stream. */
+    int dialog_picks = 0;
+    for (;;) {
+        portal_identify_stream(cap);
+        if (!portal_stream_mismatched(cap)) {
+            break;
+        }
         char stale_token[512];
         snprintf(stale_token, sizeof(stale_token), "%s", cap->ps.restore_token);
-        fprintf(stderr,
-                "[portal] token cached for %s streams %s; discarding it and "
-                "re-prompting for %s\n",
-                cap->display_id, cap->actual_display_id, cap->display_id);
-        discard_restore_token(stale_token, cap->display_id);
+        if (portal_stream_wrong_output(cap)) {
+            fprintf(stderr,
+                    "[portal] token cached for %s streams %s; discarding it "
+                    "and re-prompting for %s\n",
+                    cap->display_id, cap->actual_display_id, cap->display_id);
+            discard_restore_token(stale_token, cap->display_id);
+        } else {
+            dialog_picks++;
+            if (dialog_picks >= 3) {
+                fprintf(stderr,
+                        "[portal] picked %s but %s was requested; accepting "
+                        "after %d dialog picks\n",
+                        cap->actual_display_id, cap->display_id, dialog_picks);
+                break;
+            }
+            fprintf(stderr,
+                    "[portal] picked %s but %s was requested; re-prompting "
+                    "(pick %d)\n",
+                    cap->actual_display_id, cap->display_id, dialog_picks + 1);
+        }
         portal_close(&cap->ps);
         cap->session_open = false;
         rc = portal_open_session(&cap->ps, &cap->stop_req, want_cursor,
@@ -1775,7 +1808,6 @@ static int portal_begin_stream(tr_capture_t *cap, bool want_cursor) {
         if (rc != 0) {
             return rc;
         }
-        portal_identify_stream(cap);
     }
     rc = portal_pw_start(cap);
     if (rc != 0) {
