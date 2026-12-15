@@ -1,6 +1,6 @@
 # KDE Plasma capture backend plan
 
-Status: Phase 0+1+2+3 implemented and verified on Kubuntu 26.04 (2026-12-14); display switching via per-display portal restore tokens verified (tag `v2.0.0+kde6`).
+Status: Phase 0+1+2+3 implemented and verified on Kubuntu 26.04 (2026-12-14); display switching via per-display portal restore tokens verified (tag `v2.0.0+kde6`); portal input region targeting fix shipped (tag `v2.0.0+kde7`, live pointer verification pending).
 Target: Kubuntu 26.04, KDE Plasma 6.6 Wayland, xdg-desktop-portal 1.21, PipeWire 1.6.
 
 ## Verified on the target system
@@ -109,6 +109,17 @@ Consequence: capture must be rewritten as a ScreenCast-portal + PipeWire backend
   (`POST /api/sessions/<id>/display`) silent both ways with
   `actualDisplay` tracking; cursor-toggle restarts reuse the current
   display's token.
+- **Input targeting fixed (2026-12-15, tag `v2.0.0+kde7`)**: the portal
+  input backend only read EIS region 0 of the absolute-pointer device,
+  which on KWin is eDP-1's rectangle, so the target-output narrowing
+  never triggered for other displays and mouse/keyboard always landed
+  on eDP-1 regardless of the selected display. The mouse-move path now
+  iterates all libei regions and picks the one containing the target
+  output rect, mapping normalized coordinates directly onto that output
+  (`tr_input_set_output` already reset the target on display switch).
+  All device regions are logged at resume, plus a one-line mapping log
+  (or a WARNING if no region contains the target) on the first move
+  after a switch. Live verification with the user pending.
 - Not yet done: virtual displays (host-model change), DPMS wake.
 
 ## Architecture
