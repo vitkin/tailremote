@@ -166,6 +166,22 @@ Consequence: capture must be rewritten as a ScreenCast-portal + PipeWire backend
   actual == requested so is unaffected. Pacstall
   `2.1.0+kde3-pacstall1` installed, `dpkg -V` clean, service restarted
   on kde3. Live re-verification pending.
+- **Re-prompt on wrong dialog pick (2026-12-15, tag `v2.1.0+kde4`)**:
+  live re-test on kde3: the viewer selection cannot be passed through
+  ScreenCast `SelectSources`, so with no token for DP-3 each DP-3 request
+  prompted in the KWin dialog; wrong picks (eDP-1 at 19:16:22/19:17:02/
+  19:18:30, DP-5 at 19:16:22) were accepted, forcing viewer re-selection.
+  Dialog appears only when the requested display has no cached token —
+  perceived as "sometimes dialog, sometimes not". At 19:18:58 the correct
+  DP-3 pick minted the DP-3 token; from 19:19 switching DP-3/DP-5/eDP-1
+  was silent and correct, input following the streamed display (kde3).
+  Fix in `portal_begin_stream`: loop on output mismatch — token-sent
+  mismatches discard the token (kde2), dialog-pick mismatches re-prompt
+  tokenless immediately, up to 3 dialog picks per bring-up, then accept;
+  cancelling the dialog aborts. Pacstall `2.1.0+kde4-pacstall1`
+  installed, `dpkg -V` clean, service restarted. Live re-verification
+  pending (test: delete a per-display token, pick wrong output first,
+  expect an immediate second dialog).
 - Not yet done: virtual displays (host-model change), DPMS wake.
 
 ## Architecture
