@@ -1,0 +1,113 @@
+name: Ubuntu packages
+
+# Builds the Ubuntu/Kubuntu .deb packages for a release: one per Ubuntu
+# release and architecture (library sonames differ between 24.04 and 26.04).
+# Each package is built and unit-tested during dpkg-buildpackage, then
+# lintian-checked before it is uploaded.
+#
+# Output artifact "linux-ubuntu-debs" holds release-named files:
+#   tailremote-<version>-ubuntu<release>-<arch>.deb
+# Called by release-ubuntu.yml; can be run by hand as a dry run.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Package version (X.Y.Z or X.Y.Z+kdeN)'
+        required: true
+        type: string
+  # Manual dry run: builds and tests the packages, publishes nothing.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Package version (X.Y.Z or X.Y.Z+kdeN)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BUILD_DEPS: >-
+    build-essential cmake ninja-build pkgconf python3 binutils
+    libwayland-dev wayland-protocols libpipewire-0.3-dev libssl-dev
+    libsystemd-dev libei-dev libxkbcommon-dev
+  PACKAGE_DEPS: debhelper dpkg-dev fakeroot lintian desktop-file-utils sudo git ca-certificates
+
+jobs:
+  deb:
+    name: .deb (Ubuntu ${{ matrix.release }} ${{ matrix.arch }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { release: '24.04', arch: amd64, runs-on: ubuntu-24.04,     container: '' }
+          - { release: '24.04', arch: arm64, runs-on: ubuntu-24.04-arm, container: '' }
+          - { release: '26.04', arch: amd64, runs-on: ubuntu-24.04,     container: 'ubuntu:26.04' }
+          - { release: '26.04', arch: arm64, runs-on: ubuntu-24.04-arm, container: 'ubuntu:26.04' }
+    runs-on: ${{ matrix.runs-on }}
+    container: ${{ matrix.container || null }}
+    steps:
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          SUDO=""; [[ $(id -u) != 0 ]] && SUDO=sudo
+          export DEBIAN_FRONTEND=noninteractive
+          # Docker ubuntu images drop man pages and docs; a real system keeps
+          # them, and the package installs docs/man pages.
+          $SUDO rm -f /etc/dpkg/dpkg.cfg.d/excludes
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends $BUILD_DEPS $PACKAGE_DEPS
+          . /etc/os-release
+          [[ "$VERSION_ID" == "${{ matrix.release }}" ]] || { echo "::error::expected Ubuntu ${{ matrix.release }}, got $VERSION_ID"; exit 1; }
+          [[ "$(dpkg --print-architecture)" == "${{ matrix.arch }}" ]] || { echo "::error::wrong architecture"; exit 1; }
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Build package
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+([.][0-9]+)*(\+kde[0-9]+)?$ ]] || { echo "::error::bad version '$VERSION'"; exit 1; }
+          git config --global --add safe.directory "$PWD"
+          linux/packaging/ubuntu/build-deb.sh --version "$VERSION" --out dist
+
+      - name: Lintian
+        shell: bash
+        run: lintian --info --fail-on error,warning dist/tailremote_*.deb
+
+      - name: Name for release
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          mkdir -p out
+          cp dist/tailremote_*.deb "out/tailremote-${VERSION}-ubuntu${{ matrix.release }}-${{ matrix.arch }}.deb"
+          ls -l out
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: deb-${{ matrix.release }}-${{ matrix.arch }}
+          path: out/*.deb
+          if-no-files-found: error
+
+  collect:
+    needs: deb
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: deb-*
+          merge-multiple: true
+          path: debs
+      - name: Check all four packages
+        shell: bash
+        run: |
+          ls -l debs
+          [[ $(ls debs/*.deb | wc -l) -eq 4 ]] || { echo "::error::expected 4 packages"; exit 1; }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-ubuntu-debs
+          path: debs/*.deb
+          if-no-files-found: error

@@ -3,6 +3,13 @@
 All notable changes to TailRemote are documented in this file.
 Each release section is the single source of truth for GitHub Release notes (extracted via `python3 scripts/extract-changelog.py <version>`).
 
+## v2.2.0+kde2 (2026-12-18)
+
+### Ubuntu / Kubuntu packages
+- **Native `.deb` packages for Ubuntu / Kubuntu 24.04 and 26.04** (amd64 and arm64), built from a scratch copy by `linux/packaging/ubuntu/build-deb.sh`, with the KDE portal ScreenCast/RemoteDesktop/libei backends enabled.
+- **One-line installer and checksums**: `install-ubuntu.sh` picks the package for the running Ubuntu release and architecture, verifies it against `SHA256SUMS.txt`, installs it with apt and starts the per-user service. The release workflow builds, tests and lintian-checks all four packages on every `v*+kde*` tag and attaches build provenance attestations.
+- **Packaging hardening fix**: `tr_host_generate_random_hex` now uses `getrandom(2)` instead of `read()` from `/dev/urandom`, clearing a fortify-source + LTO `-Wstringop-overflow` false positive when building with Debian hardening flags.
+
 ## v2.2.0 (2026-12-17)
 
 ### Highlights

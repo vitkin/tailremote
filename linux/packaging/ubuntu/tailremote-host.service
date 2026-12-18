@@ -1,0 +1,21 @@
+[Unit]
+Description=TailRemote Native Linux Host
+Documentation=https://github.com/vitkin/tailremote file:///usr/share/doc/tailremote/kde-portal-capture-plan.md
+After=graphical-session.target pipewire.service wireplumber.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/tailremote up
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=5
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

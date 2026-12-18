@@ -1,0 +1,106 @@
+.TH TAILREMOTE 1 "December 2026" "tailremote" "User Commands"
+.SH NAME
+tailremote \- remote desktop host for the browser over WebRTC
+.SH SYNOPSIS
+.B tailremote
+.RI [ command ]
+.RI [ options ]
+.SH DESCRIPTION
+.B tailremote
+streams the local desktop to a web browser over WebRTC and injects the
+viewer's keyboard, mouse and touch input. Viewers connect through
+Tailscale (HTTPS via
+.BR "tailscale serve" )
+or, in Direct Network mode, over a LAN or VPN with a session token.
+.PP
+On KDE Plasma Wayland, capture uses the xdg\-desktop\-portal ScreenCast
+API and input uses the RemoteDesktop portal with libei. On Hyprland the
+wlroots screencopy and virtual\-pointer/keyboard protocols are used.
+Video is encoded with VA\-API or NVENC when available.
+.SH COMMANDS
+.TP
+.B panel
+Open the native hub window (status, displays, sessions, settings).
+.TP
+.B up
+Run the host server in the foreground. The packaged systemd user unit
+.B tailremote\-host.service
+runs this command.
+.TP
+.B status
+Print Tailscale, display, encoder, capture and input backend status.
+.TP
+.BR \-\-version ", " \-v
+Print the version.
+.TP
+.BR \-\-help ", " \-h
+Show usage.
+.SH OPTIONS FOR up
+.TP
+.BI \-\-port " N"
+Local HTTP port (default 7442).
+.TP
+.BI \-\-https\-port " N"
+Tailscale Serve HTTPS port (default 7443).
+.TP
+.BI \-\-web\-dir " DIR"
+Viewer assets (default /usr/share/tailremote/web).
+.TP
+.B \-\-headless
+Create a virtual output when no display exists.
+.TP
+.B \-\-direct
+Direct Network mode: listen on all interfaces and require a session token.
+.TP
+.BI \-\-token " TOKEN"
+Token for Direct Network mode.
+.TP
+.B \-\-no\-serve
+Do not configure
+.BR "tailscale serve" .
+.TP
+.B \-\-allow\-local
+Allow WebRTC offers from 127.0.0.1 (testing).
+.SH OPTIONS FOR panel
+.TP
+.BI \-\-port " N"
+Local host HTTP port to query (default 7442).
+.TP
+.BI \-\-render\-preview " FILE"
+Render a headless PNG screenshot of the panel and exit.
+.TP
+.BI \-\-scale " N"
+Scale factor for preview rendering.
+.SH ENVIRONMENT
+.TP
+.B TAILREMOTE_CAPTURE
+Force the capture backend:
+.BR hypr " or " portal .
+.TP
+.B TAILREMOTE_INPUT
+Force the input backend:
+.BR hypr " or " portal .
+.TP
+.B TAILREMOTE_ENCODER
+Prefer an encoder backend:
+.BR nvenc " or " vaapi .
+.TP
+.B TAILREMOTE_UPDATE_URL
+Override the release manifest URL used for update checks.
+.SH FILES
+.TP
+.I ~/.config/tailremote/
+Settings, restore tokens and the Direct Network token.
+.TP
+.I /usr/lib/systemd/user/tailremote\-host.service
+User service; enable with
+.BR "systemctl \-\-user enable \-\-now tailremote\-host.service" .
+.TP
+.I /usr/share/doc/tailremote/kde\-portal\-capture\.md
+KDE portal capture/input implementation guide and verification notes.
+.SH SECURITY
+Anyone who can open the viewer controls the desktop. Keep Direct Network
+mode on trusted networks, use long tokens, and prefer Tailscale ACLs.
+.SH SEE ALSO
+.BR tailscale (1),
+.BR systemctl (1)

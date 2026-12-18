@@ -1,0 +1,23 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: tailremote
+Source: https://github.com/LewisOrton/tailremote
+
+Files: *
+Copyright: TailRemote contributors (see the upstream repository history)
+License: AGPL-3.0-only
+ This program is free software: you can redistribute it and/or modify it
+ under the terms of the GNU Affero General Public License as published by
+ the Free Software Foundation, version 3.
+ .
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+ or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
+ License for more details.
+ .
+ The full text is in /usr/share/doc/tailremote/LICENSE and at
+ https://www.gnu.org/licenses/agpl-3.0.txt.
+
+Files: shared/TailOpus.c
+Copyright: TailRemote contributors; Opus tables from RFC 6716 (Xiph.Org Foundation, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo)
+License: BSD-3-Clause
+ See THIRD_PARTY_LICENSES.md (installed as /usr/share/doc/tailremote/THIRD_PARTY_LICENSES.md).

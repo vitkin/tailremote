@@ -1,0 +1,9 @@
+tailremote (2.2.0+kde2+ubuntu26.04) resolute; urgency=medium
+
+  * KDE feature port to upstream v2.2.0: portal ScreenCast capture and
+    RemoteDesktop/libei input, portal virtual displays and keeper session,
+    DPMS wake, per-display restore tokens, actual-display tracking,
+    soft-keyboard text input, selectable encoder backend.
+  * Ubuntu/Kubuntu .deb packaging, installer script and release workflow.
+
+ -- vitkin <vitkin@users.noreply.github.com>  Fri, 18 Dec 2026 18:00:00 +0000

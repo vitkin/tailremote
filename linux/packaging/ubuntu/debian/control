@@ -1,0 +1,44 @@
+Source: tailremote
+Section: net
+Priority: optional
+Maintainer: vitkin <vitkin@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13),
+               cmake (>= 3.20),
+               ninja-build,
+               pkgconf | pkg-config,
+               libwayland-dev,
+               wayland-protocols,
+               libpipewire-0.3-dev,
+               libssl-dev (>= 3.0),
+               libsystemd-dev,
+               libei-dev,
+               libxkbcommon-dev,
+               python3,
+               binutils
+Standards-Version: 4.6.2
+Homepage: https://github.com/vitkin/tailremote
+Rules-Requires-Root: no
+
+Package: tailremote
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Recommends: pipewire,
+            wl-clipboard,
+            xdg-desktop-portal,
+            xdg-desktop-portal-kde,
+            libnotify-bin,
+            libva2, libva-drm2, libgbm1
+Suggests: tailscale,
+          mesa-va-drivers | intel-media-va-driver,
+          nvidia-vaapi-driver
+Description: low-latency remote desktop host for the browser (TailRemote)
+ TailRemote streams your desktop to any modern browser over WebRTC with
+ hardware H.264/HEVC encoding (VA-API on Intel/AMD, NVENC on NVIDIA).
+ Viewers connect over Tailscale (HTTPS) or Direct Network mode on a LAN/VPN
+ with a token.
+ .
+ This KDE build captures KDE Plasma Wayland through the
+ xdg-desktop-portal ScreenCast API and injects input through the
+ RemoteDesktop portal and libei. It supports portal virtual displays, DPMS
+ wake, per-display restore tokens and soft-keyboard text input. Hyprland
+ continues to use wlroots screencopy and Hyprland IPC.

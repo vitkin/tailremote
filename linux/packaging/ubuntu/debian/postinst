@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ]; then
+    if [ -z "$2" ]; then
+        echo "TailRemote installed. Enable it for your user (not as root):"
+        echo "    systemctl --user enable --now tailremote-host.service"
+        echo "The first viewer connection opens the KDE Plasma screen-sharing dialog."
+        echo "Guide: /usr/share/doc/tailremote/kde-portal-capture-plan.md"
+    else
+        echo "TailRemote upgraded from $2. Restart the host to pick up the new binary:"
+        echo "    systemctl --user restart tailremote-host.service"
+    fi
+fi
+#DEBHELPER#
+exit 0

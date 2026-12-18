@@ -1,0 +1,145 @@
+name: Release (Ubuntu packages)
+
+# Publishes a GitHub release that carries the Ubuntu/Kubuntu packages and the
+# one-line installer. Triggered by pushing a version tag such as v2.2.0+kde2,
+# or manually. Manual dispatch creates a draft unless draft=false.
+#
+# Assets:
+#   tailremote-<version>-ubuntu<release>-<arch>.deb   versioned packages
+#   tailremote-ubuntu<release>-<arch>.deb             latest aliases
+#   install-ubuntu.sh                                 installer
+#   SHA256SUMS.txt                                    checksums of all of the above
+
+on:
+  push:
+    tags:
+      - 'v*+kde*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version (e.g. 2.2.0+kde2); the tag is v<version>'
+        required: true
+        type: string
+      draft:
+        description: 'Create as draft'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      draft: ${{ steps.v.outputs.draft }}
+    steps:
+      - id: v
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+            DRAFT="${INPUT_DRAFT:-true}"
+          else
+            VERSION="${REF_NAME#v}"
+            DRAFT="false"
+          fi
+          [[ "$VERSION" =~ ^[0-9]+([.][0-9]+)*(\+kde[0-9]+)?$ ]] || { echo "::error::bad version '$VERSION'"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "draft=$DRAFT" >> "$GITHUB_OUTPUT"
+
+  packages:
+    needs: meta
+    uses: ./.github/workflows/ubuntu-packages.yml
+    with:
+      version: ${{ needs.meta.outputs.version }}
+
+  publish:
+    needs: [meta, packages]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: linux-ubuntu-debs
+          path: release-artifacts
+
+      - name: Aliases, installer, checksums
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          cd release-artifacts
+          for f in tailremote-"$VERSION"-ubuntu*.deb; do
+            [[ -e "$f" ]] || { echo "::error::no packages found"; exit 1; }
+            cp "$f" "tailremote-${f#tailremote-"$VERSION"-}"
+          done
+          cp ../linux/packaging/ubuntu/install.sh install-ubuntu.sh
+          chmod +x install-ubuntu.sh
+          sha256sum tailremote-*.deb install-ubuntu.sh > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          DRAFT: ${{ needs.meta.outputs.draft }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" == "true" ]] \
+              || { echo "::error::refusing to change published release $TAG"; exit 1; }
+            gh release upload "$TAG" release-artifacts/* --clobber
+          else
+            FLAG="--latest"; [[ "$DRAFT" == "true" ]] && FLAG="--draft"
+            D="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download"
+            cat > notes.md <<EOF
+          ## TailRemote ${VERSION} for Ubuntu / Kubuntu
+
+          KDE Plasma Wayland build ported onto upstream v2.2.0: portal ScreenCast capture, RemoteDesktop/libei input, portal virtual displays, DPMS wake, per-display restore tokens, actual-display tracking, soft-keyboard text input, and encoder selection.
+
+          ### Install: paste into a terminal
+
+          \`\`\`sh
+          curl -fsSL ${D}/install-ubuntu.sh | bash
+          \`\`\`
+
+          Works on Ubuntu / Kubuntu 24.04 and 26.04, Intel/AMD and ARM. It downloads the right package, checks its SHA-256, installs it with apt, and starts the user service. Then run \`tailremote status\` for your link. Run it as your normal user, not with sudo.
+
+          ### Or download the package
+
+          | Ubuntu | Intel / AMD (amd64) | ARM (arm64) |
+          | :--- | :--- | :--- |
+          | **24.04 LTS** | [tailremote-ubuntu24.04-amd64.deb](${D}/tailremote-ubuntu24.04-amd64.deb) | [tailremote-ubuntu24.04-arm64.deb](${D}/tailremote-ubuntu24.04-arm64.deb) |
+          | **26.04 LTS** | [tailremote-ubuntu26.04-amd64.deb](${D}/tailremote-ubuntu26.04-amd64.deb) | [tailremote-ubuntu26.04-arm64.deb](${D}/tailremote-ubuntu26.04-arm64.deb) |
+
+          Then: \`sudo apt install ./tailremote-ubuntu*.deb\` and \`systemctl --user enable --now tailremote-host.service\`.
+
+          On first viewer connection, pick the screen in the KDE Plasma screen-sharing dialog; later connections reuse the saved restore token. Check downloads with \`SHA256SUMS.txt\`. Guide: [docs/kde-portal-capture-plan.md](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/docs/kde-portal-capture-plan.md).
+          EOF
+            gh release create "$TAG" release-artifacts/* --title "TailRemote ${TAG} (KDE / Ubuntu)" \
+              --target "$GITHUB_SHA" --notes-file notes.md "$FLAG"
+          fi
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-artifacts/tailremote-*.deb
+            release-artifacts/install-ubuntu.sh
+            release-artifacts/SHA256SUMS.txt

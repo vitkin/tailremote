@@ -405,3 +405,11 @@ Mirror `tr_capture_hypr.c` state machine:
 - DMA-BUF negotiation/format modifier handling is the most error-prone part; ship MemFd-only first and add DMA-BUF behind the existing fallback.
 - Running under `systemd --user` requires `WAYLAND_DISPLAY`/`DBUS_SESSION_BUS_ADDRESS`; add fallback resolution from `/run/user/<uid>`.
 - `tr_capture_list_displays` is called on hot paths (status polling); opening a Wayland connection per call is costly -- cache with a short TTL or keep a dedicated enumeration connection.
+
+## Ubuntu / Kubuntu `.deb` packaging
+
+- `linux/packaging/ubuntu/build-deb.sh` copies the working tree to a scratch directory, stamps `debian/changelog` and runs `dpkg-buildpackage -b`; the package is written as `tailremote_<version>+ubuntu<release>_<arch>.deb`.
+- The package installs `/usr/bin/tailremote`, minified web assets under `/usr/share/tailremote/web`, the user unit `/usr/lib/systemd/user/tailremote-host.service` (KDE session target), icons, desktop entry, man page and this guide under `/usr/share/doc/tailremote/`.
+- `.github/workflows/ubuntu-packages.yml` builds 24.04 and 26.04 packages for amd64/arm64 (ctest + lintian in each build), and `.github/workflows/release-ubuntu.yml` publishes them on `v*+kde*` tags together with `install-ubuntu.sh` and `SHA256SUMS.txt`.
+- `linux/packaging/ubuntu/install.sh` downloads the matching release alias, verifies SHA-256, installs with apt and starts the per-user service as the normal desktop user.
+- Build hardening check: `tr_host_generate_random_hex` uses `getrandom(2)` so Debian fortify-source + LTO builds do not trip `-Wstringop-overflow` on `read()` into a fixed stack buffer.
