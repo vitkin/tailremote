@@ -155,3 +155,20 @@ bool tr_capture_open_wayland(tr_capture_t *cap);
 void tr_capture_close_wayland(tr_capture_t *cap);
 void tr_capture_start_frame(tr_capture_t *cap);
 void tr_capture_release_dmabufs(tr_capture_t *cap);
+
+/* Hypr/wlroots capture backend entry points. The public tr_capture_* API
+ * lives in src/tr_capture.c and dispatches to these via
+ * tr_capture_backend_hypr (defined in tr_capture_hypr.c). */
+tr_capture_t *hypr_capture_create(const char *display_id, int target_fps,
+                                  tr_frame_cb on_frame, void *userdata);
+int hypr_capture_start(tr_capture_t *cap);
+void hypr_capture_stop(tr_capture_t *cap);
+void hypr_capture_set_show_cursor(tr_capture_t *cap, bool show);
+void hypr_capture_disable_dmabuf(tr_capture_t *cap);
+void hypr_capture_actual_display_id(tr_capture_t *cap, char *out, size_t out_size);
+void hypr_capture_request_settle(tr_capture_t *cap);
+void hypr_capture_destroy(tr_capture_t *cap);
+int hypr_capture_list_displays(tr_display_t *out, int max_out);
+int hypr_capture_ensure_headless(int width, int height, int fps, float scale,
+                                 char *out_name, size_t out_cap);
+int hypr_capture_remove_headless(const char *name);

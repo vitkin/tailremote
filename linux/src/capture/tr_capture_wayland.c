@@ -565,7 +565,7 @@ static struct wl_output *select_target_output(tr_capture_t *cap) {
         snprintf(want, sizeof(want), "%s", cap->display_id);
     } else {
         tr_display_t list[TR_MAX_OUTPUTS];
-        int n = tr_capture_list_displays(list, TR_MAX_OUTPUTS);
+        int n = hypr_capture_list_displays(list, TR_MAX_OUTPUTS);
         for (int i = 0; i < n; i++) {
             if (list[i].primary) {
                 snprintf(want, sizeof(want), "%s", list[i].id);

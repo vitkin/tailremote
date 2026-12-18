@@ -3,6 +3,7 @@
 #endif
 
 #include "tr_capture_internal.h"
+#include "tr_capture_backend.h"
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
 
 #include <errno.h>
@@ -377,7 +378,7 @@ static void wake_capture_thread(tr_capture_t *cap) {
     }
 }
 
-tr_capture_t *tr_capture_create(const char *display_id, int target_fps,
+tr_capture_t *hypr_capture_create(const char *display_id, int target_fps,
                                 tr_frame_cb on_frame, void *userdata) {
     if (!on_frame) {
         return NULL;
@@ -421,7 +422,7 @@ tr_capture_t *tr_capture_create(const char *display_id, int target_fps,
     return cap;
 }
 
-int tr_capture_start(tr_capture_t *cap) {
+int hypr_capture_start(tr_capture_t *cap) {
     if (!cap || cap->started) {
         return -1;
     }
@@ -437,7 +438,7 @@ int tr_capture_start(tr_capture_t *cap) {
     return 0;
 }
 
-void tr_capture_stop(tr_capture_t *cap) {
+void hypr_capture_stop(tr_capture_t *cap) {
     if (!cap || !cap->started) {
         return;
     }
@@ -449,7 +450,7 @@ void tr_capture_stop(tr_capture_t *cap) {
     tr_capture_release_cursor_hide(cap);
 }
 
-void tr_capture_set_show_cursor(tr_capture_t *cap, bool show) {
+void hypr_capture_set_show_cursor(tr_capture_t *cap, bool show) {
     if (!cap) {
         return;
     }
@@ -461,7 +462,7 @@ void tr_capture_set_show_cursor(tr_capture_t *cap, bool show) {
     }
 }
 
-void tr_capture_disable_dmabuf(tr_capture_t *cap) {
+void hypr_capture_disable_dmabuf(tr_capture_t *cap) {
     if (!cap) {
         return;
     }
@@ -471,7 +472,7 @@ void tr_capture_disable_dmabuf(tr_capture_t *cap) {
     }
 }
 
-void tr_capture_request_settle(tr_capture_t *cap) {
+void hypr_capture_request_settle(tr_capture_t *cap) {
     if (!cap) {
         return;
     }
@@ -479,11 +480,11 @@ void tr_capture_request_settle(tr_capture_t *cap) {
     wake_capture_thread(cap);
 }
 
-void tr_capture_destroy(tr_capture_t *cap) {
+void hypr_capture_destroy(tr_capture_t *cap) {
     if (!cap) {
         return;
     }
-    tr_capture_stop(cap);
+    hypr_capture_stop(cap);
     tr_capture_release_cursor_hide(cap);
     if (cap->wake_fd >= 0) {
         close(cap->wake_fd);
@@ -493,3 +494,26 @@ void tr_capture_destroy(tr_capture_t *cap) {
     pthread_mutex_destroy(&cap->mb_mu);
     free(cap);
 }
+
+void hypr_capture_actual_display_id(tr_capture_t *cap, char *out, size_t out_size) {
+    /* Hyprland honors the requested target; display_id is set at create. */
+    if (!cap || !out || out_size == 0) {
+        return;
+    }
+    snprintf(out, out_size, "%s", cap->display_id);
+}
+
+const tr_capture_backend_t tr_capture_backend_hypr = {
+    .name              = "hypr",
+    .list_displays     = hypr_capture_list_displays,
+    .ensure_headless   = hypr_capture_ensure_headless,
+    .remove_headless   = hypr_capture_remove_headless,
+    .create            = hypr_capture_create,
+    .start             = hypr_capture_start,
+    .stop              = hypr_capture_stop,
+    .set_show_cursor   = hypr_capture_set_show_cursor,
+    .disable_dmabuf    = hypr_capture_disable_dmabuf,
+    .actual_display_id = hypr_capture_actual_display_id,
+    .request_settle    = hypr_capture_request_settle,
+    .destroy           = hypr_capture_destroy,
+};

@@ -23,7 +23,7 @@ static int run_hyprctl(const char *const argv[], char **out_buf, size_t *out_len
     return (rc == 0 && exit_code == 0) ? 0 : -1;
 }
 
-int tr_capture_list_displays(tr_display_t *out, int max_out) {
+int hypr_capture_list_displays(tr_display_t *out, int max_out) {
     if (!out || max_out <= 0) {
         return -1;
     }
@@ -88,7 +88,7 @@ int tr_capture_list_displays(tr_display_t *out, int max_out) {
     return count;
 }
 
-int tr_capture_ensure_headless(int width, int height, int fps, float scale,
+int hypr_capture_ensure_headless(int width, int height, int fps, float scale,
                                char *out_name, size_t out_cap) {
     if (width <= 0)  width = 1920;
     if (height <= 0) height = 1080;
@@ -97,7 +97,7 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
 
     const char *mon_name = "TAILREMOTE";
     tr_display_t list[TR_MAX_OUTPUTS];
-    int n = tr_capture_list_displays(list, TR_MAX_OUTPUTS);
+    int n = hypr_capture_list_displays(list, TR_MAX_OUTPUTS);
     bool exists = false;
     for (int i = 0; i < n; i++) {
         if (strcmp(list[i].id, mon_name) == 0) {
@@ -139,7 +139,7 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
 
     /* Wait up to 1s for Hyprland to publish the headless output with the requested mode */
     for (int attempt = 0; attempt < 20; attempt++) {
-        n = tr_capture_list_displays(list, TR_MAX_OUTPUTS);
+        n = hypr_capture_list_displays(list, TR_MAX_OUTPUTS);
         for (int i = 0; i < n; i++) {
             float ds = list[i].scale - scale;
             if (strcmp(list[i].id, mon_name) == 0 &&
@@ -159,7 +159,7 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
     return -1;
 }
 
-int tr_capture_remove_headless(const char *name) {
+int hypr_capture_remove_headless(const char *name) {
     const char *target = (name && name[0]) ? name : "TAILREMOTE";
     const char *argv[] = {"hyprctl", "output", "remove", target, NULL};
     return run_hyprctl(argv, NULL, NULL);
