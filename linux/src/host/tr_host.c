@@ -154,15 +154,15 @@ void tr_host_format_direct_share_url(const char *ip, uint16_t port, const char *
 void tr_host_generate_random_hex(char *out, size_t nbytes) {
     uint8_t raw[32];
     if (nbytes > sizeof(raw)) nbytes = sizeof(raw);
-    int fd = open("/dev/urandom", O_RDONLY);
     size_t got = 0;
-    if (fd >= 0) {
-        while (got < nbytes) {
-            ssize_t r = read(fd, raw + got, nbytes - got);
-            if (r <= 0) break;
-            got += (size_t)r;
-        }
-        close(fd);
+    /* getrandom(2): kernel CSPRNG without needing /dev/urandom in the
+     * namespace (also avoids a -Wstringop-overflow false positive that
+     * fortify level 3 + LTO reports for read() into a stack buffer). */
+    while (got < nbytes) {
+        ssize_t r = getrandom(raw + got, nbytes - got, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
     }
     if (got < nbytes) {
         uint64_t s = tr_host_now_ms() ^ ((uint64_t)getpid() << 16);
