@@ -152,6 +152,16 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
                       rstats.target_bitrate_bps ? rstats.target_bitrate_bps : s->target_bitrate_bps);
         tr_jb_kv_uint(&jb, "maxBitrate", s->max_bitrate_bps);
         tr_jb_kv_int(&jb, "captureFps", s->fps);
+        tr_jb_kv_str(&jb, "requestedDisplay", s->display_id);
+        {
+            char actual_disp[64] = {0};
+            if (s->cap) {
+                tr_capture_actual_display_id(s->cap, actual_disp, sizeof(actual_disp));
+            }
+            if (actual_disp[0]) {
+                tr_jb_kv_str(&jb, "actualDisplay", actual_disp);
+            }
+        }
         tr_jb_kv_double(&jb, "totalEncodeTime", s->total_encode_sec);
         tr_jb_kv_str(&jb, "error", s->last_error);
         if (npath[0]) tr_jb_kv_str(&jb, "networkPath", npath);
