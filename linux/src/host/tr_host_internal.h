@@ -67,6 +67,19 @@ typedef struct tr_session {
     atomic_bool tearing_down;
     atomic_bool capture_dmabuf;
     atomic_uint_fast64_t frames_encoded;
+    /* Stream diagnostics (see the watchdog in tr_host_media.c). */
+    atomic_uint_fast64_t cap_frames;      /* frames the capture offered while connected */
+    atomic_uint_fast64_t cap_dropped;     /* ... and those dropped because the viewer is not connected */
+    atomic_uint_fast64_t enc_errors;      /* encoder calls that failed */
+    atomic_uint_fast64_t bytes_encoded;
+    atomic_uint_fast64_t encode_since_ms; /* start of the encoder call in progress, 0 if none */
+    atomic_uint_fast64_t send_since_ms;   /* start of the network send in progress, 0 if none */
+    atomic_uint_fast64_t encoder_resets;  /* encoders recreated by the watchdog */
+    atomic_uint_fast64_t last_cap_ms;     /* when the capture last offered a frame */
+    atomic_bool enc_reset;                /* watchdog: drop the encoder, the next frame makes a new one */
+    atomic_bool watch_stop;
+    pthread_t watch_thread;
+    bool watch_started;                   /* guarded by media_mu */
     atomic_uint_fast64_t disconnected_ms;
     uint64_t created_ms;
     double total_encode_sec;

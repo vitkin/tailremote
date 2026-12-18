@@ -3,6 +3,13 @@
 All notable changes to TailRemote are documented in this file.
 Each release section is the single source of truth for GitHub Release notes (extracted via `python3 scripts/extract-changelog.py <version>`).
 
+## v2.2.0+kde3 (2026-12-18)
+
+### Stream diagnostics
+- **Stream-diagnostics layer ported from the gooob5 line (3aa2d39)**: per-session capture and encode counters (frames offered, frames dropped while the viewer is away, encoded bytes, encoder errors, watchdog encoder resets, blocked encode/send times) and a per-session watchdog that logs fps, bitrate and encode time every ten seconds, warns when an encoder or send call stops returning, reports a silent capture with the PipeWire stream state and skip counters, and recreates an encoder that takes frames and gives none for six seconds. The log period is adjustable with `TAILREMOTE_STREAM_LOG_MS`.
+- **Portal capture statistics**: the KDE portal backend now counts PipeWire buffers, delivered frames and skipped buffers (empty / corrupted / other), tracks and logs stream state changes, drops buffers the compositor flagged corrupted, and exposes the counters in `/api/sessions/<id>/stats` (`captureStreamState`, `captureBuffers`, `captureSkipped*`) alongside the new encode and send counters.
+- **Stall-detection unit test** (`test_stream_watch`).
+
 ## v2.2.0+kde2 (2026-12-18)
 
 ### Ubuntu / Kubuntu packages

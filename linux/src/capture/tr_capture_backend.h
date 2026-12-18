@@ -22,6 +22,7 @@ typedef struct {
     void (*disable_dmabuf)(tr_capture_t *cap);
     void (*actual_display_id)(tr_capture_t *cap, char *out, size_t out_size);
     void (*request_settle)(tr_capture_t *cap);
+    bool (*get_stats)(tr_capture_t *cap, tr_capture_stats_t *out); /* optional; NULL when the backend has no stream counters */
     void (*destroy)(tr_capture_t *cap);
 } tr_capture_backend_t;
 

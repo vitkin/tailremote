@@ -106,6 +106,20 @@ void tr_capture_request_settle(tr_capture_t *cap) {
     backend()->request_settle(cap);
 }
 
+bool tr_capture_get_stats(tr_capture_t *cap, tr_capture_stats_t *out) {
+    if (out) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (!cap || !out) {
+        return false;
+    }
+    const tr_capture_backend_t *b = backend();
+    if (!b->get_stats) {
+        return false;
+    }
+    return b->get_stats(cap, out);
+}
+
 void tr_capture_destroy(tr_capture_t *cap) {
     if (!cap) {
         return;

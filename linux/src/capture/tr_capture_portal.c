@@ -49,6 +49,7 @@
 #include <pipewire/thread-loop.h>
 
 #include <spa/buffer/buffer.h>
+#include <spa/buffer/meta.h>
 #include <spa/param/buffers.h>
 #include <spa/param/format.h>
 #include <spa/param/video/format-utils.h>
@@ -1391,6 +1392,14 @@ typedef struct tr_capture {
     bool     format_ready;
     bool     dmabuf_logged;
 
+    /* Stream diagnostics (tr_capture_get_stats); reset when the stream opens. */
+    atomic_uint_fast64_t st_buffers;
+    atomic_uint_fast64_t st_delivered;
+    atomic_uint_fast64_t st_empty;
+    atomic_uint_fast64_t st_corrupt;
+    atomic_uint_fast64_t st_other;
+    atomic_int           st_pw_state;
+
     pslot_t         slots[TR_BUF_SLOTS];
     pthread_mutex_t frame_mu;
     pthread_cond_t  frame_cv;
@@ -1474,8 +1483,10 @@ static void portal_slots_reset(tr_capture_t *cap) {
 
 static void on_pw_state_changed(void *data, enum pw_stream_state old,
                                 enum pw_stream_state state, const char *error) {
-    (void)old;
     tr_capture_t *cap = (tr_capture_t *)data;
+    atomic_store(&cap->st_pw_state, (int)state);
+    fprintf(stderr, "[portal] pipewire stream %s -> %s\n",
+            pw_stream_state_as_string(old), pw_stream_state_as_string(state));
     if (state == PW_STREAM_STATE_ERROR) {
         fprintf(stderr, "[portal] pipewire stream error: %s\n", error ? error : "unknown");
     }
@@ -1547,8 +1558,18 @@ static void on_pw_process(void *data) {
 
     struct pw_buffer *pb;
     while ((pb = pw_stream_dequeue_buffer(cap->pw_stream))) {
+        atomic_fetch_add(&cap->st_buffers, 1);
         struct spa_buffer *sb = pb->buffer;
         if (!sb || sb->n_datas == 0 || !sb->datas[0].chunk) {
+            atomic_fetch_add(&cap->st_other, 1);
+            pw_stream_queue_buffer(cap->pw_stream, pb);
+            continue;
+        }
+        /* Buffers the compositor flagged corrupted are not worth encoding. */
+        struct spa_meta_header *mh =
+            spa_buffer_find_meta_data(sb, SPA_META_Header, sizeof(*mh));
+        if (mh && (mh->flags & SPA_META_HEADER_FLAG_CORRUPTED)) {
+            atomic_fetch_add(&cap->st_corrupt, 1);
             pw_stream_queue_buffer(cap->pw_stream, pb);
             continue;
         }
@@ -1557,12 +1578,14 @@ static void on_pw_process(void *data) {
         bool             want_dma = atomic_load(&cap->dmabuf_wanted) &&
                                     !atomic_load(&cap->dmabuf_disabled);
         if (!is_dma && !d->data) {
+            atomic_fetch_add(&cap->st_other, 1);
             pw_stream_queue_buffer(cap->pw_stream, pb);
             continue;
         }
         if (is_dma && !want_dma) {
             /* Stream negotiated before DMA-BUF was disabled: drop frames
              * until the MemFd restart lands. */
+            atomic_fetch_add(&cap->st_other, 1);
             pw_stream_queue_buffer(cap->pw_stream, pb);
             continue;
         }
@@ -1583,6 +1606,7 @@ static void on_pw_process(void *data) {
         pthread_mutex_unlock(&cap->frame_mu);
 
         if (w == 0 || h == 0 || stride == 0) {
+            atomic_fetch_add(&cap->st_other, 1);
             pw_stream_queue_buffer(cap->pw_stream, pb);
             continue;
         }
@@ -1591,6 +1615,16 @@ static void on_pw_process(void *data) {
         }
         size_t need = (size_t)stride * h;
         if (!is_dma && d->chunk->size < need) {
+            if (d->chunk->size == 0) {
+                atomic_fetch_add(&cap->st_empty, 1); /* no new content */
+            } else {
+                atomic_fetch_add(&cap->st_other, 1);
+            }
+            pw_stream_queue_buffer(cap->pw_stream, pb);
+            continue;
+        }
+        if (d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) {
+            atomic_fetch_add(&cap->st_corrupt, 1);
             pw_stream_queue_buffer(cap->pw_stream, pb);
             continue;
         }
@@ -1664,6 +1698,7 @@ static void on_pw_process(void *data) {
             s->is_dmabuf    = true;
             s->seq          = ++cap->seq_counter;
             s->state        = SLOT_READY;
+            atomic_fetch_add(&cap->st_delivered, 1);
             if (!cap->dmabuf_logged) {
                 cap->dmabuf_logged = true;
                 fprintf(stderr,
@@ -1694,6 +1729,7 @@ static void on_pw_process(void *data) {
                 s->is_dmabuf  = false;
                 s->seq        = ++cap->seq_counter;
                 s->state      = SLOT_READY;
+                atomic_fetch_add(&cap->st_delivered, 1);
                 pthread_cond_broadcast(&cap->frame_cv);
                 pthread_mutex_unlock(&cap->frame_mu);
             } else {
@@ -1754,6 +1790,14 @@ static int portal_pw_start(tr_capture_t *cap) {
         return -1;
     }
     pw_stream_add_listener(cap->pw_stream, &cap->pw_hook, &k_stream_events, cap);
+
+    /* Diagnostics counts are per stream open. */
+    atomic_store(&cap->st_buffers, 0);
+    atomic_store(&cap->st_delivered, 0);
+    atomic_store(&cap->st_empty, 0);
+    atomic_store(&cap->st_corrupt, 0);
+    atomic_store(&cap->st_other, 0);
+    atomic_store(&cap->st_pw_state, 0);
 
     uint8_t buf[2048];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
@@ -2520,6 +2564,19 @@ static void portal_request_settle(tr_capture_t *cap) {
     pthread_mutex_unlock(&cap->frame_mu);
 }
 
+static bool portal_get_stats(tr_capture_t *cap, tr_capture_stats_t *out) {
+    if (!cap || !out) {
+        return false;
+    }
+    out->buffers         = atomic_load(&cap->st_buffers);
+    out->delivered       = atomic_load(&cap->st_delivered);
+    out->skipped_empty   = atomic_load(&cap->st_empty);
+    out->skipped_corrupt = atomic_load(&cap->st_corrupt);
+    out->skipped_other   = atomic_load(&cap->st_other);
+    out->state           = atomic_load(&cap->st_pw_state);
+    return true;
+}
+
 static void portal_destroy(tr_capture_t *cap) {
     if (!cap) {
         return;
@@ -2590,5 +2647,6 @@ const tr_capture_backend_t tr_capture_backend_portal = {
     .disable_dmabuf  = portal_disable_dmabuf,
     .actual_display_id = portal_actual_display_id,
     .request_settle  = portal_request_settle,
+    .get_stats       = portal_get_stats,
     .destroy         = portal_destroy,
 };

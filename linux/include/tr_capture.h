@@ -73,6 +73,19 @@ void tr_capture_disable_dmabuf(tr_capture_t *cap);
  * different output than the requested display_id. */
 void tr_capture_actual_display_id(tr_capture_t *cap, char *out, size_t out_size);
 void tr_capture_request_settle(tr_capture_t *cap);
+
+/* Diagnostics of the capture stream, for backends that read a PipeWire stream
+ * (KDE portal). Counts since the stream opened. */
+typedef struct {
+    uint64_t buffers;         /* buffers PipeWire handed over */
+    uint64_t delivered;       /* of those, frames passed on */
+    uint64_t skipped_empty;   /* no new content (cursor-only update) */
+    uint64_t skipped_corrupt; /* flagged corrupted by the compositor */
+    uint64_t skipped_other;   /* bad size, format not negotiated, ... */
+    int      state;           /* PipeWire stream state: -1 error, 0 unconnected, 1 connecting, 2 paused, 3 streaming */
+} tr_capture_stats_t;
+/* False when this backend has no such stream. */
+bool tr_capture_get_stats(tr_capture_t *cap, tr_capture_stats_t *out);
 void tr_capture_destroy(tr_capture_t *cap);
 
 #ifdef __cplusplus

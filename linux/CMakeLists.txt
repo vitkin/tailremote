@@ -223,6 +223,10 @@ if(BUILD_TESTING)
   target_compile_options(test_capture_fit PRIVATE -Wall -Wextra -Werror)
   add_test(NAME test_capture_fit COMMAND test_capture_fit)
 
+  add_executable(test_stream_watch tests/test_stream_watch.c)
+  target_compile_options(test_stream_watch PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME test_stream_watch COMMAND test_stream_watch)
+
   add_executable(test_input_keymap tests/test_input_keymap.c)
   target_include_directories(test_input_keymap PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"

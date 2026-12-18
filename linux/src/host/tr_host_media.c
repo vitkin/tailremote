@@ -1,5 +1,8 @@
 #include "tr_host_internal.h"
 #include "transfer_pacer.h"
+#include "tr_stream_watch.h"
+
+#include <time.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,7 +42,10 @@ static void on_encoded_packet(const tr_encoded_pkt_t *pkt, void *userdata) {
     vf.rtp_timestamp_90khz = rtp_ts;
     vf.is_keyframe = pkt->is_keyframe ? 1 : 0;
 
+    atomic_store(&s->send_since_ms, tr_host_now_ms());
     tailrtc_send_video_frame_ex(s->rtc, &vf);
+    atomic_store(&s->send_since_ms, 0);
+    atomic_fetch_add(&s->bytes_encoded, pkt->size);
     atomic_fetch_add(&s->frames_encoded, 1);
     s->total_encode_sec += pkt->encode_ms / 1000.0;
 }
@@ -47,9 +53,21 @@ static void on_encoded_packet(const tr_encoded_pkt_t *pkt, void *userdata) {
 static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
     tr_session_t *s = (tr_session_t *)userdata;
     if (!s || !frame || frame->width == 0 || frame->height == 0) return;
-    if (!atomic_load(&s->connected) || atomic_load(&s->tearing_down)) return;
+    if (atomic_load(&s->tearing_down)) return;
+    if (!atomic_load(&s->connected)) {
+        atomic_fetch_add(&s->cap_dropped, 1);
+        return;
+    }
+    atomic_fetch_add(&s->cap_frames, 1);
+    atomic_store(&s->last_cap_ms, tr_host_now_ms());
 
     pthread_mutex_lock(&s->media_mu);
+    if (atomic_exchange(&s->enc_reset, false) && s->enc) {
+        /* The watchdog saw frames going in and none coming out. */
+        tr_encoder_destroy(s->enc);
+        s->enc = NULL;
+        atomic_fetch_add(&s->encoder_resets, 1);
+    }
 
     /* Input must target the output actually being streamed, which on the
      * portal backend can differ from the requested display (the restore
@@ -102,7 +120,11 @@ static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
     }
 
     bool idr = atomic_exchange(&s->force_idr, false);
-    if (tr_encoder_encode(s->enc, frame, idr) != 0) {
+    atomic_store(&s->encode_since_ms, tr_host_now_ms());
+    int enc_rc = tr_encoder_encode(s->enc, frame, idr);
+    atomic_store(&s->encode_since_ms, 0);
+    if (enc_rc != 0) {
+        atomic_fetch_add(&s->enc_errors, 1);
         if (frame->is_dmabuf && s->cap) {
             atomic_store(&s->capture_dmabuf, false);
             tr_capture_disable_dmabuf(s->cap);
@@ -126,6 +148,95 @@ static void on_audio_packet(const uint8_t *opus_data, size_t opus_len,
     tailrtc_send_audio_packet(s->rtc, opus_data, opus_len, rtp_ts);
 }
 
+/* Every two seconds while a viewer is connected: log the stream's health every
+ * ten (frames captured and encoded per second, bitrate, encode time, what the
+ * capture stream is doing), say so when a call into the encoder or the network
+ * does not return, and recreate an encoder that takes frames and gives none. */
+static void *watch_main(void *arg) {
+    tr_session_t *s = (tr_session_t *)arg;
+    tr_watch_state_t w;
+    memset(&w, 0, sizeof(w));
+    uint64_t log_every_ms = 10000; /* TAILREMOTE_STREAM_LOG_MS: for tests */
+    const char *log_env = getenv("TAILREMOTE_STREAM_LOG_MS");
+    if (log_env && atoi(log_env) >= 1000) log_every_ms = (uint64_t)atoi(log_env);
+    uint64_t t_log = tr_host_now_ms(), cap_log = 0, enc_log = 0, bytes_log = 0;
+    double enc_sec_log = 0;
+    bool warned_enc = false, warned_send = false, warned_silent = false;
+    while (!atomic_load(&s->watch_stop)) {
+        for (int i = 0; i < 20 && !atomic_load(&s->watch_stop); i++) {
+            struct timespec ts = { 0, 100 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+        if (atomic_load(&s->watch_stop)) break;
+        if (!atomic_load(&s->connected)) {
+            w.primed = 0;
+            continue;
+        }
+        const uint64_t now = tr_host_now_ms();
+        const uint64_t cap = atomic_load(&s->cap_frames), enc = atomic_load(&s->frames_encoded);
+        const uint64_t bytes = atomic_load(&s->bytes_encoded);
+        const uint64_t enc_since = atomic_load(&s->encode_since_ms), send_since = atomic_load(&s->send_since_ms);
+
+        if (enc_since && now - enc_since > 3000) {
+            if (!warned_enc)
+                fprintf(stderr, "[tailremote] stream: the encoder (%s) has not returned from one frame for %llu ms\n",
+                        s->backend, (unsigned long long)(now - enc_since));
+            warned_enc = true;
+        } else {
+            warned_enc = false;
+        }
+        if (send_since && now - send_since > 3000) {
+            if (!warned_send)
+                fprintf(stderr, "[tailremote] stream: sending one video frame to the viewer has not returned for %llu ms\n",
+                        (unsigned long long)(now - send_since));
+            warned_send = true;
+        } else {
+            warned_send = false;
+        }
+        if (!enc_since && !send_since && tr_watch_step(&w, cap, enc)) {
+            fprintf(stderr, "[tailremote] stream: capture offered frames but the %s encoder produced none for 6 s; "
+                            "recreating the encoder\n", s->backend);
+            atomic_store(&s->enc_reset, true);
+            atomic_store(&s->force_idr, true);
+        }
+        const uint64_t last_cap = atomic_load(&s->last_cap_ms);
+        if (last_cap && now - last_cap > 15000) {
+            if (!warned_silent) {
+                tr_capture_stats_t cs;
+                bool have = false;
+                if (pthread_mutex_trylock(&s->media_mu) == 0) {
+                    have = s->cap && tr_capture_get_stats(s->cap, &cs);
+                    pthread_mutex_unlock(&s->media_mu);
+                }
+                fprintf(stderr, "[tailremote] stream: no frame from the capture for %llu s (a still screen sends none)%s",
+                        (unsigned long long)((now - last_cap) / 1000), have ? "" : "\n");
+                if (have)
+                    fprintf(stderr, "; PipeWire stream state %d, %llu buffers, %llu empty, %llu corrupt, %llu other skipped\n",
+                            cs.state, (unsigned long long)cs.buffers, (unsigned long long)cs.skipped_empty,
+                            (unsigned long long)cs.skipped_corrupt, (unsigned long long)cs.skipped_other);
+            }
+            warned_silent = true;
+        } else {
+            warned_silent = false;
+        }
+
+        if (now - t_log >= log_every_ms) {
+            const double dt = (double)(now - t_log) / 1000.0;
+            const double enc_sec = s->total_encode_sec;
+            const uint64_t denc = enc - enc_log;
+            fprintf(stderr, "[tailremote] stream %s %ux%u: captured %.1f fps, encoded %.1f fps, %.0f kbit/s (target %u), "
+                            "encode %.1f ms/frame, errors %llu, encoder resets %llu, offered while not connected %llu\n",
+                    s->backend, s->frame_width, s->frame_height, (double)(cap - cap_log) / dt, (double)denc / dt,
+                    (double)(bytes - bytes_log) * 8.0 / 1000.0 / dt, s->target_bitrate_bps,
+                    denc ? (enc_sec - enc_sec_log) * 1000.0 / (double)denc : 0.0,
+                    (unsigned long long)atomic_load(&s->enc_errors), (unsigned long long)atomic_load(&s->encoder_resets),
+                    (unsigned long long)atomic_load(&s->cap_dropped));
+            t_log = now; cap_log = cap; enc_log = enc; bytes_log = bytes; enc_sec_log = enc_sec;
+        }
+    }
+    return NULL;
+}
+
 static void on_rtc_connected(void *userdata) {
     tr_session_t *s = (tr_session_t *)userdata;
     if (!s || atomic_load(&s->tearing_down)) return;
@@ -139,6 +250,10 @@ static void on_rtc_connected(void *userdata) {
         }
         if (s->cap) {
             tr_capture_request_settle(s->cap);
+        }
+        if (!s->watch_started) {
+            atomic_store(&s->watch_stop, false);
+            s->watch_started = pthread_create(&s->watch_thread, NULL, watch_main, s) == 0;
         }
     }
     pthread_mutex_unlock(&s->media_mu);
@@ -359,6 +474,12 @@ void tr_host_teardown_session_resources(tr_session_t *s) {
     if (!s) return;
     atomic_store(&s->tearing_down, true);
     atomic_store(&s->connected, false);
+    atomic_store(&s->watch_stop, true);
+    pthread_mutex_lock(&s->media_mu);
+    bool watching = s->watch_started;
+    s->watch_started = false;
+    pthread_mutex_unlock(&s->media_mu);
+    if (watching) pthread_join(s->watch_thread, NULL);
     if (s->audio) {
         tr_audio_stop(s->audio);
         tr_audio_destroy(s->audio);

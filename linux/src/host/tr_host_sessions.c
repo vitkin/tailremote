@@ -163,6 +163,30 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
             }
         }
         tr_jb_kv_double(&jb, "totalEncodeTime", s->total_encode_sec);
+        tr_jb_kv_uint(&jb, "bytesEncoded", atomic_load(&s->bytes_encoded));
+        tr_jb_kv_uint(&jb, "captureFramesIn", atomic_load(&s->cap_frames));
+        tr_jb_kv_uint(&jb, "captureFramesNotConnected", atomic_load(&s->cap_dropped));
+        tr_jb_kv_uint(&jb, "encoderErrors", atomic_load(&s->enc_errors));
+        tr_jb_kv_uint(&jb, "encoderResets", atomic_load(&s->encoder_resets));
+        {
+            const uint64_t now = tr_host_now_ms();
+            const uint64_t es = atomic_load(&s->encode_since_ms), ss = atomic_load(&s->send_since_ms);
+            const uint64_t lc = atomic_load(&s->last_cap_ms);
+            tr_jb_kv_uint(&jb, "encodeBlockedMs", es && now > es ? now - es : 0);
+            tr_jb_kv_uint(&jb, "sendBlockedMs", ss && now > ss ? now - ss : 0);
+            tr_jb_kv_uint(&jb, "msSinceCaptureFrame", lc && now > lc ? now - lc : 0);
+        }
+        if (pthread_mutex_trylock(&s->media_mu) == 0) {
+            tr_capture_stats_t cs;
+            if (s->cap && tr_capture_get_stats(s->cap, &cs)) {
+                tr_jb_kv_int(&jb, "captureStreamState", cs.state);
+                tr_jb_kv_uint(&jb, "captureBuffers", cs.buffers);
+                tr_jb_kv_uint(&jb, "captureSkippedEmpty", cs.skipped_empty);
+                tr_jb_kv_uint(&jb, "captureSkippedCorrupt", cs.skipped_corrupt);
+                tr_jb_kv_uint(&jb, "captureSkippedOther", cs.skipped_other);
+            }
+            pthread_mutex_unlock(&s->media_mu);
+        }
         tr_jb_kv_str(&jb, "error", s->last_error);
         if (npath[0]) tr_jb_kv_str(&jb, "networkPath", npath);
         tr_jb_obj_end(&jb);

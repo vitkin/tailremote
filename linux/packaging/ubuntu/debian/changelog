@@ -1,3 +1,12 @@
+tailremote (2.2.0+kde3+ubuntu26.04) resolute; urgency=medium
+
+  * Stream diagnostics ported from the gooob5 line: per-session capture
+    and encode counters, a watchdog that logs stream health and recreates
+    a wedged encoder, and portal PipeWire stream statistics exposed in
+    /api/sessions/<id>/stats.
+
+ -- vitkin <vitkin@users.noreply.github.com>  Fri, 18 Dec 2026 19:00:00 +0000
+
 tailremote (2.2.0+kde2+ubuntu26.04) resolute; urgency=medium
 
   * KDE feature port to upstream v2.2.0: portal ScreenCast capture and
