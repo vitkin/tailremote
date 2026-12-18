@@ -1,5 +1,7 @@
 #include "tr_capture.h"
 #include "tr_encoder.h"
+#include "tr_input.h"
+#include "tr_input_backend.h"
 #include "host/tr_host.h"
 #include "tr_json.h"
 #include "tr_omarchy.h"
@@ -273,11 +275,32 @@ static void print_local_diagnostics(void) {
         printf("GPU/Enc:    renderD128=%s, encoder=%s, codecs=%s, gbm=%s\n",
                render_state, enc.backend, codecs, gbm_state);
     }
+    {
+        const char *enc_forced = getenv("TAILREMOTE_ENCODER");
+        if (enc_forced && enc_forced[0]) {
+            printf("Enc override: TAILREMOTE_ENCODER=%s (preferred=%s)\n", enc_forced,
+                   tr_encoder_preferred_backend());
+        }
+    }
 
     const char *pw_state = probe_pipewire_state();
     bool has_wl_clip = has_executable_in_path("wl-copy") && has_executable_in_path("wl-paste");
     printf("Subsystems: pipewire=%s, wl-clipboard=%s\n",
            pw_state, has_wl_clip ? "ok" : "missing");
+#ifdef TAILREMOTE_HAS_PORTAL
+    printf("Capture:    backend=%s, screencast-portal=%s\n",
+           tr_capture_backend_name(),
+           tr_capture_portal_available() ? "ok" : "unavailable");
+#else
+    printf("Capture:    backend=%s\n", tr_capture_backend_name());
+#endif
+#ifdef TAILREMOTE_HAS_EI_PORTAL
+    printf("Input:      backend=%s, remotedesktop-portal=%s\n",
+           tr_input_backend_name(),
+           tr_input_portal_available() ? "ok" : "unavailable");
+#else
+    printf("Input:      backend=%s\n", tr_input_backend_name());
+#endif
     printf("Logs:       journalctl --user -u tailremote-host.service -n 50 --no-pager\n");
 }
 
