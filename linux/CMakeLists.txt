@@ -115,6 +115,7 @@ set(TR_LINUX_SOURCES
   src/host/tr_host_transfer.c
   src/host/tr_update.c
   src/capture/tr_capture.c
+  src/tr_input.c
   src/capture/tr_capture_hypr.c
   src/capture/tr_capture_displays.c
   src/capture/tr_capture_wayland.c
@@ -199,6 +200,17 @@ if(PIPEWIRE_FOUND AND LIBSYSTEMD_FOUND)
   target_sources(tailremote PRIVATE src/capture/tr_capture_portal.c)
   target_compile_definitions(tailremote PRIVATE TAILREMOTE_HAS_PORTAL=1)
   target_link_libraries(tailremote PRIVATE PkgConfig::LIBSYSTEMD)
+endif()
+pkg_check_modules(LIBEI QUIET IMPORTED_TARGET libei-1.0)
+if(LIBSYSTEMD_FOUND AND LIBEI_FOUND)
+  target_sources(tailremote PRIVATE src/tr_input_portal.c)
+  target_compile_definitions(tailremote PRIVATE TAILREMOTE_HAS_EI_PORTAL=1)
+  target_link_libraries(tailremote PRIVATE PkgConfig::LIBEI PkgConfig::LIBSYSTEMD)
+endif()
+pkg_check_modules(XKBCOMMON QUIET IMPORTED_TARGET xkbcommon)
+if(LIBSYSTEMD_FOUND AND LIBEI_FOUND AND XKBCOMMON_FOUND)
+  target_compile_definitions(tailremote PRIVATE TAILREMOTE_HAS_XKBCOMMON=1)
+  target_link_libraries(tailremote PRIVATE PkgConfig::XKBCOMMON)
 endif()
 
 include(CTest)

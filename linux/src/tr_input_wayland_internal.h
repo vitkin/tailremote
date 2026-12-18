@@ -108,3 +108,15 @@ void tr_input_ensure_default_keymap(struct tr_input *in);
 int tr_input_upload_xkb_keymap(struct tr_input *in);
 void tr_input_push_modifiers_locked(struct tr_input *in, uint32_t dep, uint32_t lat,
                                     uint32_t lock, uint32_t grp, bool force);
+
+/* Hypr/wlroots input backend entry points (dispatched via tr_input_backend_hypr). */
+tr_input_t *hypr_input_create_for_display(const char *display_id);
+void hypr_input_set_output(tr_input_t *in, const char *display_id);
+void hypr_input_destroy(tr_input_t *in);
+void hypr_input_mouse_move(tr_input_t *in, double norm_x, double norm_y);
+void hypr_input_mouse_button(tr_input_t *in, uint32_t button_index, bool down);
+void hypr_input_mouse_wheel(tr_input_t *in, double dx, double dy);
+void hypr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods);
+void hypr_input_text(tr_input_t *in, const char *text);
+void hypr_input_release_all(tr_input_t *in);
+void hypr_input_set_idle_inhibit(tr_input_t *in, bool active);

@@ -1,4 +1,5 @@
 #include "tr_input_wayland_internal.h"
+#include "tr_input_backend.h"
 /* Linux evdev mouse button codes (<linux/input-event-codes.h>) */
 enum {
     TR_BTN_LEFT   = 0x110,
@@ -385,7 +386,7 @@ static const struct wl_registry_listener k_registry_listener = {
     .global_remove = registry_handle_global_remove,
 };
 
-tr_input_t *tr_input_create_for_display(const char *display_id) {
+tr_input_t *hypr_input_create_for_display(const char *display_id) {
     struct tr_input *in = (struct tr_input *)calloc(1, sizeof(*in));
     if (!in) {
         return NULL;
@@ -448,11 +449,7 @@ tr_input_t *tr_input_create_for_display(const char *display_id) {
     return in;
 }
 
-tr_input_t *tr_input_create(void) {
-    return tr_input_create_for_display(NULL);
-}
-
-void tr_input_set_output(tr_input_t *in, const char *display_id) {
+void hypr_input_set_output(tr_input_t *in, const char *display_id) {
     if (!in) {
         return;
     }
@@ -471,12 +468,12 @@ void tr_input_set_output(tr_input_t *in, const char *display_id) {
     pthread_mutex_unlock(&in->lock);
 }
 
-void tr_input_destroy(tr_input_t *in) {
+void hypr_input_destroy(tr_input_t *in) {
     if (!in) {
         return;
     }
 
-    tr_input_release_all(in);
+    hypr_input_release_all(in);
 
     pthread_mutex_lock(&in->lock);
     if (in->idle_inhibitor) {
@@ -545,7 +542,7 @@ void tr_input_destroy(tr_input_t *in) {
     free(in);
 }
 
-void tr_input_mouse_move(tr_input_t *in, double norm_x, double norm_y) {
+void hypr_input_mouse_move(tr_input_t *in, double norm_x, double norm_y) {
     if (!in) {
         return;
     }
@@ -570,7 +567,7 @@ void tr_input_mouse_move(tr_input_t *in, double norm_x, double norm_y) {
     pthread_mutex_unlock(&in->lock);
 }
 
-void tr_input_mouse_button(tr_input_t *in, uint32_t button_index, bool down) {
+void hypr_input_mouse_button(tr_input_t *in, uint32_t button_index, bool down) {
     if (!in || button_index > 4u) {
         return;
     }
@@ -600,7 +597,7 @@ void tr_input_mouse_button(tr_input_t *in, uint32_t button_index, bool down) {
     pthread_mutex_unlock(&in->lock);
 }
 
-void tr_input_mouse_wheel(tr_input_t *in, double dx, double dy) {
+void hypr_input_mouse_wheel(tr_input_t *in, double dx, double dy) {
     if (!in) {
         return;
     }
@@ -637,7 +634,7 @@ void tr_input_mouse_wheel(tr_input_t *in, double dx, double dy) {
     pthread_mutex_unlock(&in->lock);
 }
 
-void tr_input_release_all(tr_input_t *in) {
+void hypr_input_release_all(tr_input_t *in) {
     if (!in) {
         return;
     }
@@ -688,7 +685,7 @@ void tr_input_release_all(tr_input_t *in) {
     pthread_mutex_unlock(&in->lock);
 }
 
-void tr_input_set_idle_inhibit(tr_input_t *in, bool active) {
+void hypr_input_set_idle_inhibit(tr_input_t *in, bool active) {
     if (!in) {
         return;
     }
@@ -716,3 +713,17 @@ void tr_input_set_idle_inhibit(tr_input_t *in, bool active) {
     }
     pthread_mutex_unlock(&in->lock);
 }
+
+const tr_input_backend_t tr_input_backend_hypr = {
+    .name           = "hypr",
+    .create         = (void *(*)(const char *))hypr_input_create_for_display,
+    .set_output     = (void (*)(void *, const char *))hypr_input_set_output,
+    .destroy        = (void (*)(void *))hypr_input_destroy,
+    .mouse_move     = (void (*)(void *, double, double))hypr_input_mouse_move,
+    .mouse_button   = (void (*)(void *, uint32_t, bool))hypr_input_mouse_button,
+    .mouse_wheel    = (void (*)(void *, double, double))hypr_input_mouse_wheel,
+    .key            = (void (*)(void *, const char *, bool, uint8_t))hypr_input_key,
+    .text           = (void (*)(void *, const char *))hypr_input_text,
+    .release_all    = (void (*)(void *))hypr_input_release_all,
+    .set_idle_inhibit = (void (*)(void *, bool))hypr_input_set_idle_inhibit,
+};

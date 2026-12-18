@@ -1,5 +1,6 @@
 #include "tr_input_keymap.h"
 #include "tr_input_wayland_internal.h"
+#include "tr_input_textmap.h"
 
 bool tr_input_key_bitset_get(const uint64_t bits[4], uint32_t keycode) {
     if (keycode >= 256) {
@@ -319,7 +320,7 @@ int tr_input_upload_xkb_keymap(struct tr_input *in) {
     return 0;
 }
 
-void tr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods) {
+void hypr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods) {
     if (!in || !dom_code) {
         return;
     }
@@ -388,3 +389,47 @@ void tr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods)
     pthread_mutex_unlock(&in->lock);
 }
 
+
+/* Soft-keyboard text ({type:"text"}): tap each character's evdev key on
+ * the embedded US keymap, adding Shift while pressing a shifted symbol
+ * and restoring the XKB-serialized modifiers afterwards. */
+void hypr_input_text(tr_input_t *in, const char *text) {
+    if (!in || !text || !text[0]) {
+        return;
+    }
+    pthread_mutex_lock(&in->lock);
+    if (in->vkbd && in->display) {
+        uint32_t dep = in->mods_depressed, lat = in->mods_latched,
+                 lock = in->mods_locked, grp = in->active_group;
+        if (in->xkb.state) {
+            tr_xkb_serialize(&in->xkb, in->pressed_keys, 0u, false,
+                             &dep, &lat, &lock, &grp);
+        }
+        const char *p = text;
+        while (*p) {
+            int32_t cp = tr_text_utf8_next(&p);
+            if (cp < 0) {
+                continue;
+            }
+            bool shift = false;
+            uint32_t kc = tr_text_char_to_evdev((uint32_t)cp, &shift);
+            if (kc == 0) {
+                continue;
+            }
+            const uint32_t ts = tr_input_now_ms();
+            const bool temp_shift = shift && !(dep & TR_XKB_MOD_SHIFT);
+            if (temp_shift) {
+                tr_input_push_modifiers_locked(in, dep | TR_XKB_MOD_SHIFT, lat, lock, grp, true);
+            }
+            zwp_virtual_keyboard_v1_key(in->vkbd, ts, kc,
+                                        WL_KEYBOARD_KEY_STATE_PRESSED);
+            zwp_virtual_keyboard_v1_key(in->vkbd, ts, kc,
+                                        WL_KEYBOARD_KEY_STATE_RELEASED);
+            if (temp_shift) {
+                tr_input_push_modifiers_locked(in, dep, lat, lock, grp, true);
+            }
+        }
+        wl_display_flush(in->display);
+    }
+    pthread_mutex_unlock(&in->lock);
+}
