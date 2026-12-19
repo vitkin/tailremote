@@ -2382,16 +2382,19 @@ static void *portal_capture_main(void *arg) {
  * ========================================================================= */
 
 static int portal_ensure_headless(int width, int height, int fps, float scale,
-                                  char *out_name, size_t out_cap) {
+                                  char *out_name, size_t out_cap, bool *out_created) {
     (void)fps;
     (void)scale;
+    if (out_created) *out_created = false;
     if (!out_name || out_cap == 0) {
         return -1;
     }
     pthread_mutex_lock(&g_keeper_mu);
+    bool existed = g_keeper_active;
     int rc = keeper_ensure_locked(width, height);
     if (rc == 0) {
         snprintf(out_name, out_cap, "%s", g_keeper_output);
+        if (out_created) *out_created = !existed;
     }
     pthread_mutex_unlock(&g_keeper_mu);
     if (rc == 0) {

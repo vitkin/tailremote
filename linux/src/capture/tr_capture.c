@@ -64,8 +64,8 @@ int tr_capture_list_displays(tr_display_t *out, int max_out) {
 }
 
 int tr_capture_ensure_headless(int width, int height, int fps, float scale,
-                               char *out_name, size_t out_cap) {
-    return backend()->ensure_headless(width, height, fps, scale, out_name, out_cap);
+                               char *out_name, size_t out_cap, bool *out_created) {
+    return backend()->ensure_headless(width, height, fps, scale, out_name, out_cap, out_created);
 }
 
 int tr_capture_remove_headless(const char *name) {

@@ -170,5 +170,5 @@ void hypr_capture_request_settle(tr_capture_t *cap);
 void hypr_capture_destroy(tr_capture_t *cap);
 int hypr_capture_list_displays(tr_display_t *out, int max_out);
 int hypr_capture_ensure_headless(int width, int height, int fps, float scale,
-                                 char *out_name, size_t out_cap);
+                                 char *out_name, size_t out_cap, bool *out_created);
 int hypr_capture_remove_headless(const char *name);

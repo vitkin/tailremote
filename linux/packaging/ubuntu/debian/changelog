@@ -1,3 +1,14 @@
+tailremote (2.3.1+kde1+ubuntu26.04) resolute; urgency=medium
+
+  * Merge upstream v2.3.1: security hardening (per-boot loopback
+    capability keys, direct-auth rate limiting, HTTP/RNG hardening),
+    VA-API/NVENC colorimetry and HEVC geometry fixes, per-device
+    session coexistence and takeover, trackpad magnify gestures, and
+    the refactored web viewer. KDE portal capture/input stack and
+    stream diagnostics carried over.
+
+ -- vitkin <vitkin@users.noreply.github.com>  Sat, 19 Dec 2026 12:00:00 +0000
+
 tailremote (2.2.0+kde3+ubuntu26.04) resolute; urgency=medium
 
   * Stream diagnostics ported from the gooob5 line: per-session capture

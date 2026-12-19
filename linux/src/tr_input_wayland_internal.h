@@ -94,6 +94,8 @@ struct tr_input {
     uint32_t active_group;
     bool keymap_dirty;
     bool mods_dirty;
+    bool magnify_active;
+    bool magnify_synth_ctrl;
     tr_xkb_t xkb;
     tr_input_hypr_t hypr;
 };
@@ -120,3 +122,5 @@ void hypr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mod
 void hypr_input_text(tr_input_t *in, const char *text);
 void hypr_input_release_all(tr_input_t *in);
 void hypr_input_set_idle_inhibit(tr_input_t *in, bool active);
+
+bool tr_input_set_magnify_ctrl_locked(struct tr_input *in, bool active);

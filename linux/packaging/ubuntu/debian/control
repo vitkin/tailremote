@@ -21,7 +21,7 @@ Rules-Requires-Root: no
 
 Package: tailremote
 Architecture: amd64 arm64
-Depends: ${shlibs:Depends}, ${misc:Depends}
+Depends: ${shlibs:Depends}, ${misc:Depends}, curl
 Recommends: pipewire,
             wl-clipboard,
             xdg-desktop-portal,

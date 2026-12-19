@@ -12,7 +12,7 @@ typedef struct {
     const char *name;
     int (*list_displays)(tr_display_t *out, int max_out);
     int (*ensure_headless)(int width, int height, int fps, float scale,
-                           char *out_name, size_t out_cap);
+                           char *out_name, size_t out_cap, bool *out_created);
     int (*remove_headless)(const char *name);
     tr_capture_t *(*create)(const char *display_id, int target_fps,
                             tr_frame_cb on_frame, void *userdata);
