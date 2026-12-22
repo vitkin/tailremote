@@ -185,6 +185,13 @@ static void mon_sync_logical_size(wl_mon_t *mon) {
                                            (uint32_t)matched->logical_w,
                                            (uint32_t)matched->logical_h);
     }
+    if (matched && matched->name[0]) {
+        tr_portal_session_set_actual_output(mon->ps, matched->name);
+        const char *requested = tr_portal_session_requested_display(mon->ps);
+        if (requested[0] && strcmp(requested, matched->name) != 0) {
+            tr_portal_token_refile(requested, matched->name);
+        }
+    }
 }
 
 static void mon_wl_geometry(void *data, struct wl_output *o, int32_t x, int32_t y,

@@ -293,9 +293,115 @@ static void test_virtual_restore_token_isolation(void) {
     unsetenv("XDG_CONFIG_HOME");
 }
 
+static void test_per_display_restore_token(void) {
+    char tmpdir[] = "/tmp/tr-portal-tok-disp-XXXXXX";
+    TR_CHECK(mkdtemp(tmpdir) != NULL);
+
+    char base_path[512];
+    snprintf(base_path, sizeof(base_path), "%s/portal_restore_token", tmpdir);
+    TR_CHECK(setenv("TAILREMOTE_PORTAL_TOKEN_PATH", base_path, 1) == 0);
+
+    char path[512];
+    char tok[256];
+
+    /* An empty display falls back to the global token path. */
+    TR_CHECK(tr_portal_token_path_for(NULL, path, sizeof(path)));
+    TR_CHECK(strcmp(path, base_path) == 0);
+    TR_CHECK(tr_portal_token_path_for("", path, sizeof(path)));
+    TR_CHECK(strcmp(path, base_path) == 0);
+
+    /* Per-display suffix, sanitized for the filesystem. */
+    TR_CHECK(tr_portal_token_path_for("eDP-1", path, sizeof(path)));
+    snprintf(tok, sizeof(tok), "%s.eDP-1", base_path);
+    TR_CHECK(strcmp(path, tok) == 0);
+    TR_CHECK(tr_portal_token_path_for("weird/name x", path, sizeof(path)));
+    snprintf(tok, sizeof(tok), "%s.weird_name_x", base_path);
+    TR_CHECK(strcmp(path, tok) == 0);
+    TR_CHECK(tr_portal_token_path_for("..", path, sizeof(path)));
+    snprintf(tok, sizeof(tok), "%s.unknown", base_path);
+    TR_CHECK(strcmp(path, tok) == 0);
+
+    /* Round trip and isolation between displays. */
+    TR_CHECK(!tr_portal_token_load_for("eDP-1", tok, sizeof(tok)));
+    TR_CHECK(tr_portal_token_save_for("eDP-1", "token-for-edp"));
+    TR_CHECK(tr_portal_token_save_for("DP-3", "token-for-dp3"));
+    TR_CHECK(tr_portal_token_load_for("eDP-1", tok, sizeof(tok)));
+    TR_CHECK(strcmp(tok, "token-for-edp") == 0);
+    TR_CHECK(tr_portal_token_load_for("DP-3", tok, sizeof(tok)));
+    TR_CHECK(strcmp(tok, "token-for-dp3") == 0);
+    TR_CHECK(!tr_portal_token_load_for("HDMI-A-1", tok, sizeof(tok)));
+
+    /* The global token is untouched by per-display saves and loads. */
+    TR_CHECK(tr_portal_token_save("global-token"));
+    TR_CHECK(tr_portal_token_load(tok, sizeof(tok)));
+    TR_CHECK(strcmp(tok, "global-token") == 0);
+    TR_CHECK(tr_portal_token_load_for("eDP-1", tok, sizeof(tok)));
+    TR_CHECK(strcmp(tok, "token-for-edp") == 0);
+
+    /* Clearing one display leaves the others alone. */
+    tr_portal_token_clear_for("eDP-1");
+    TR_CHECK(!tr_portal_token_load_for("eDP-1", tok, sizeof(tok)));
+    TR_CHECK(tr_portal_token_load_for("DP-3", tok, sizeof(tok)));
+    TR_CHECK(strcmp(tok, "token-for-dp3") == 0);
+
+    /* Invalid tokens are rejected. */
+    TR_CHECK(!tr_portal_token_save_for("DP-3", ""));
+    TR_CHECK(!tr_portal_token_save_for("DP-3", "bad\ntoken"));
+
+    /* Re-filing a token moves it between displays. */
+    TR_CHECK(tr_portal_token_save_for("eDP-1", "token-for-edp"));
+    tr_portal_token_refile("eDP-1", "DP-3");
+    TR_CHECK(!tr_portal_token_load_for("eDP-1", tok, sizeof(tok)));
+    TR_CHECK(tr_portal_token_load_for("DP-3", tok, sizeof(tok)));
+
+    char lock_path[520];
+    const char *locks[] = { "", ".eDP-1", ".DP-3" };
+    for (size_t i = 0; i < sizeof(locks) / sizeof(locks[0]); i++) {
+        snprintf(lock_path, sizeof(lock_path), "%s%s.lock", base_path, locks[i]);
+        (void)unlink(lock_path);
+    }
+    (void)rmdir(tmpdir);
+    unsetenv("TAILREMOTE_PORTAL_TOKEN_PATH");
+}
+
+static void test_match_output(void) {
+    tr_portal_output_info_t outs[3];
+    memset(outs, 0, sizeof(outs));
+    outs[0].name = "eDP-1";
+    outs[0].xdg_name = "DP-1-1 eDP-1 DP-1-2";
+    outs[0].has_logical_pos = true;
+    outs[0].logical_x = 0;
+    outs[0].logical_y = 0;
+    outs[1].name = "DP-3";
+    outs[1].has_logical_pos = true;
+    outs[1].logical_x = 1920;
+    outs[1].logical_y = 0;
+    outs[2].name = "DP-5";
+    outs[2].has_logical_pos = true;
+    outs[2].logical_x = 3840;
+    outs[2].logical_y = 0;
+
+    TR_CHECK(tr_portal_match_output(outs, 3, "eDP-1", false, 0, 0) == 0);
+    TR_CHECK(tr_portal_match_output(outs, 3, "DP-3", false, 0, 0) == 1);
+    TR_CHECK(tr_portal_match_output(outs, 3, "DP-1-1 eDP-1 DP-1-2", false, 0, 0) == 0);
+    /* Position fallback when the mapping id matches nothing. */
+    TR_CHECK(tr_portal_match_output(outs, 3, "", true, 1920, 0) == 1);
+    TR_CHECK(tr_portal_match_output(outs, 3, "unknown-output", true, 3840, 0) == 2);
+    /* A single output matches unconditionally. */
+    tr_portal_output_info_t one[1];
+    memset(one, 0, sizeof(one));
+    one[0].name = "eDP-1";
+    TR_CHECK(tr_portal_match_output(one, 1, "", false, 0, 0) == 0);
+    /* Nothing to match among several outputs. */
+    TR_CHECK(tr_portal_match_output(outs, 3, "", false, 0, 0) == -1);
+    TR_CHECK(tr_portal_match_output(outs, 0, "eDP-1", false, 0, 0) == -1);
+}
+
 int main(void) {
     test_restore_token_persistence();
     test_virtual_restore_token_isolation();
+    test_per_display_restore_token();
+    test_match_output();
     test_pipewire_format_and_layout();
     test_portal_input_release();
     test_portal_dup_pipewire_fd();

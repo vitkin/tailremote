@@ -52,6 +52,10 @@ struct tr_portal_session {
     bool has_stream_pos;
     int32_t stream_x;
     int32_t stream_y;
+    /* Display the host asked to capture ("" when unspecified) and the
+     * wl_output name the stream was matched to (monitor thread). */
+    char requested_display[64];
+    char actual_output[64];
     struct ei *eis;
     struct ei_device *eis_devices[TR_EIS_DEVICE_COUNT];
     tr_xkb_t eis_xkb;
@@ -94,6 +98,9 @@ int tr_portal_match_output(const tr_portal_output_info_t *outputs,
 bool tr_portal_token_load_at(const char *path, char *out, size_t cap);
 bool tr_portal_token_save_at(const char *path, const char *token);
 void tr_portal_token_clear_at(const char *path);
+
+void tr_portal_session_set_actual_output(tr_portal_session_t *ps, const char *name);
+void tr_portal_token_refile(const char *from_display, const char *to_display);
 
 void tr_portal_monitor_start(tr_portal_session_t *ps);
 void tr_portal_monitor_wake(tr_portal_session_t *ps);

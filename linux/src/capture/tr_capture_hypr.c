@@ -450,7 +450,8 @@ int tr_capture_start(tr_capture_t *cap) {
         uint32_t req_w = 0u, req_h = 0u;
         tr_portal_session_t *ps = want_virtual
             ? tr_portal_virtual_acquire(&req_w, &req_h)
-            : tr_portal_session_open(atomic_load(&cap->show_cursor));
+            : tr_portal_session_open(cap->display_id[0] ? cap->display_id : NULL,
+                                     atomic_load(&cap->show_cursor));
         if (!ps) {
             atomic_store(&cap->active, false);
             return -1;
@@ -585,6 +586,25 @@ struct tr_portal_session *tr_capture_get_portal_session(tr_capture_t *cap) {
         return NULL;
     }
     return cap->portal_session;
+}
+
+void tr_capture_actual_display_id(const tr_capture_t *cap, char *out, size_t out_size) {
+    if (!out || out_size == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (!cap) {
+        return;
+    }
+    if (cap->use_portal && cap->portal_session && !cap->portal_is_virtual) {
+        char actual[64] = {0};
+        if (tr_portal_session_actual_output(cap->portal_session, actual, sizeof(actual)) &&
+            actual[0]) {
+            snprintf(out, out_size, "%s", actual);
+            return;
+        }
+    }
+    snprintf(out, out_size, "%s", cap->display_id);
 }
 
 void tr_capture_destroy(tr_capture_t *cap) {

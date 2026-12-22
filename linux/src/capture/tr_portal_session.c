@@ -5,6 +5,7 @@
 #include "tr_portal_internal.h"
 #include "tr_settings.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -67,6 +68,82 @@ void tr_portal_token_clear(void) {
         return;
     }
     tr_portal_token_clear_at(path);
+}
+
+bool tr_portal_token_path_for(const char *display_id, char *out, size_t cap) {
+    char base[PATH_MAX];
+    if (!out || cap == 0 || !tr_portal_token_path(base, sizeof(base))) {
+        return false;
+    }
+    if (!display_id || !display_id[0]) {
+        int n = snprintf(out, cap, "%s", base);
+        return n > 0 && (size_t)n < cap;
+    }
+    char safe[64];
+    size_t j = 0;
+    for (size_t i = 0; display_id[i] && j < sizeof(safe) - 1; i++) {
+        char c = display_id[i];
+        safe[j++] = (isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-') ? c : '_';
+    }
+    safe[j] = '\0';
+    if (j == 0 || strcmp(safe, ".") == 0 || strcmp(safe, "..") == 0) {
+        snprintf(safe, sizeof(safe), "unknown");
+    }
+    int n = snprintf(out, cap, "%s.%s", base, safe);
+    return n > 0 && (size_t)n < cap;
+}
+
+bool tr_portal_token_load_for(const char *display_id, char *out, size_t cap) {
+    char path[PATH_MAX];
+    if (!tr_portal_token_path_for(display_id, path, sizeof(path))) {
+        return false;
+    }
+    return tr_portal_token_load_at(path, out, cap);
+}
+
+bool tr_portal_token_save_for(const char *display_id, const char *token) {
+    char path[PATH_MAX];
+    if (!tr_portal_token_path_for(display_id, path, sizeof(path))) {
+        return false;
+    }
+    return tr_portal_token_save_at(path, token);
+}
+
+void tr_portal_token_clear_for(const char *display_id) {
+    char path[PATH_MAX];
+    if (!tr_portal_token_path_for(display_id, path, sizeof(path))) {
+        return;
+    }
+    tr_portal_token_clear_at(path);
+}
+
+/* Move the token cached for one display to another display's file. Used when
+ * the compositor granted a different output than the one requested: the
+ * token belongs to the granted output, so the requested display prompts
+ * again next time and the granted one reconnects silently. */
+void tr_portal_token_refile(const char *from_display, const char *to_display) {
+    char from_path[PATH_MAX];
+    char to_path[PATH_MAX];
+    if (!from_display || !from_display[0] || !to_display || !to_display[0]) {
+        return;
+    }
+    if (strcmp(from_display, to_display) == 0) {
+        return;
+    }
+    if (!tr_portal_token_path_for(from_display, from_path, sizeof(from_path)) ||
+        !tr_portal_token_path_for(to_display, to_path, sizeof(to_path))) {
+        return;
+    }
+    if (access(from_path, F_OK) != 0) {
+        return;
+    }
+    if (rename(from_path, to_path) == 0) {
+        fprintf(stderr, "[portal] restore token re-filed %s -> %s (the compositor granted the other output)\n",
+                from_display, to_display);
+    } else {
+        fprintf(stderr, "[portal] could not re-file restore token %s -> %s: %s\n",
+                from_display, to_display, strerror(errno));
+    }
 }
 
 #ifdef TAILREMOTE_HAS_SDBUS
@@ -476,10 +553,12 @@ static uint64_t pack_stream_size(uint32_t w, uint32_t h) {
     return ((uint64_t)w << 32) | (uint64_t)h;
 }
 
-static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virtual_display) {
+static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virtual_display,
+                                                     const char *display_id) {
 #ifndef TAILREMOTE_HAS_SDBUS
     (void)show_cursor;
     (void)virtual_display;
+    (void)display_id;
     return NULL;
 #else
     sd_bus *bus = NULL;
@@ -487,10 +566,23 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
         return NULL;
     }
 
+    /* Physical captures with a requested display keep a per-display token;
+     * the global token silently restores whichever output it was minted
+     * for, which is not necessarily the one the host (or the viewer) asked
+     * for. Virtual displays keep their own token file. */
+    const bool per_display = !virtual_display && display_id && display_id[0];
     char saved_token[TR_PORTAL_TOKEN_MAX];
-    bool has_token = virtual_display
-        ? tr_portal_virtual_token_load(saved_token, sizeof(saved_token))
-        : tr_portal_token_load(saved_token, sizeof(saved_token));
+    bool has_token;
+    if (virtual_display) {
+        has_token = tr_portal_virtual_token_load(saved_token, sizeof(saved_token));
+    } else if (per_display) {
+        has_token = tr_portal_token_load_for(display_id, saved_token, sizeof(saved_token));
+        fprintf(stderr, "[portal] capture %s: %s\n", display_id,
+                has_token ? "replaying its restore token"
+                          : "no restore token yet; the compositor will ask");
+    } else {
+        has_token = tr_portal_token_load(saved_token, sizeof(saved_token));
+    }
     uint32_t source_types = virtual_display ? TR_PORTAL_SRC_VIRTUAL : TR_PORTAL_SRC_MONITOR;
     char session_handle[256] = {0};
     portal_resp_t start_resp;
@@ -517,6 +609,8 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
         }
         if (virtual_display) {
             tr_portal_virtual_token_clear();
+        } else if (per_display) {
+            tr_portal_token_clear_for(display_id);
         } else {
             tr_portal_token_clear();
         }
@@ -531,6 +625,8 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
     if (start_resp.restore_token[0]) {
         if (virtual_display) {
             (void)tr_portal_virtual_token_save(start_resp.restore_token);
+        } else if (per_display) {
+            (void)tr_portal_token_save_for(display_id, start_resp.restore_token);
         } else {
             (void)tr_portal_token_save(start_resp.restore_token);
         }
@@ -568,6 +664,9 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
     ps->monitor_wake_fd = -1;
     snprintf(ps->session_handle, sizeof(ps->session_handle), "%s", session_handle);
     snprintf(ps->mapping_id, sizeof(ps->mapping_id), "%s", start_resp.mapping_id);
+    if (per_display) {
+        snprintf(ps->requested_display, sizeof(ps->requested_display), "%s", display_id);
+    }
     ps->has_stream_pos = start_resp.has_pos;
     ps->stream_x = start_resp.pos_x;
     ps->stream_y = start_resp.pos_y;
@@ -596,12 +695,45 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
 #endif
 }
 
-tr_portal_session_t *tr_portal_session_open(bool show_cursor) {
-    return portal_session_open_impl(show_cursor, false);
+tr_portal_session_t *tr_portal_session_open(const char *display_id, bool show_cursor) {
+    return portal_session_open_impl(show_cursor, false, display_id);
 }
 
 tr_portal_session_t *tr_portal_session_open_virtual(bool show_cursor) {
-    return portal_session_open_impl(show_cursor, true);
+    return portal_session_open_impl(show_cursor, true, NULL);
+}
+
+void tr_portal_session_set_actual_output(tr_portal_session_t *ps, const char *name) {
+    if (!ps || !name || !name[0]) {
+        return;
+    }
+    pthread_mutex_lock(&ps->mu);
+    if (ps->actual_output[0] == '\0' || strcmp(ps->actual_output, name) != 0) {
+        snprintf(ps->actual_output, sizeof(ps->actual_output), "%s", name);
+        if (ps->requested_display[0] && strcmp(ps->requested_display, name) != 0) {
+            fprintf(stderr, "[portal] capture %s is actually streaming %s\n",
+                    ps->requested_display, name);
+        }
+    }
+    pthread_mutex_unlock(&ps->mu);
+}
+
+bool tr_portal_session_actual_output(tr_portal_session_t *ps, char *out, size_t cap) {
+    if (!ps || !out || cap == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    pthread_mutex_lock(&ps->mu);
+    bool have = ps->actual_output[0] != '\0';
+    if (have) {
+        snprintf(out, cap, "%s", ps->actual_output);
+    }
+    pthread_mutex_unlock(&ps->mu);
+    return have;
+}
+
+const char *tr_portal_session_requested_display(const tr_portal_session_t *ps) {
+    return ps ? ps->requested_display : "";
 }
 
 tr_portal_session_t *tr_portal_session_ref(tr_portal_session_t *ps) {

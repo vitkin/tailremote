@@ -86,6 +86,10 @@ void tr_capture_disable_dmabuf(tr_capture_t *cap);
 void tr_capture_request_settle(tr_capture_t *cap);
 int tr_capture_get_drm_render_idx(const tr_capture_t *cap);
 struct tr_portal_session *tr_capture_get_portal_session(tr_capture_t *cap);
+/* Copy the output actually being streamed ("" when unknown). On the portal
+ * backend the compositor dialog / restore token can select a different
+ * output than the requested display_id; other backends report display_id. */
+void tr_capture_actual_display_id(const tr_capture_t *cap, char *out, size_t out_size);
 void tr_capture_destroy(tr_capture_t *cap);
 
 #ifdef __cplusplus

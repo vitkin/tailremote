@@ -48,6 +48,15 @@ bool tr_portal_token_load(char *out, size_t cap);
 bool tr_portal_token_save(const char *token);
 void tr_portal_token_clear(void);
 
+/* Per-display restore tokens: <token path>.<sanitized display id>. Restore
+ * tokens are opaque and silently restore whichever output they were minted
+ * for, so each display caches its own token; an empty display_id falls back
+ * to the global token path. */
+bool tr_portal_token_path_for(const char *display_id, char *out, size_t cap);
+bool tr_portal_token_load_for(const char *display_id, char *out, size_t cap);
+bool tr_portal_token_save_for(const char *display_id, const char *token);
+void tr_portal_token_clear_for(const char *display_id);
+
 bool tr_portal_virtual_token_path(char *out, size_t cap);
 bool tr_portal_virtual_token_load(char *out, size_t cap);
 bool tr_portal_virtual_token_save(const char *token);
@@ -60,7 +69,11 @@ tr_portal_vdisp_caps_t tr_portal_eval_vdisp_caps(const char *xdg_current_desktop
                                                  int kwin_minor);
 tr_portal_vdisp_caps_t tr_portal_detect_vdisp_caps(void);
 
-tr_portal_session_t *tr_portal_session_open(bool show_cursor);
+/* Open a physical-display capture session. display_id ("" / NULL for none)
+ * names the output the host wants: its per-display restore token is replayed
+ * when cached, otherwise the compositor dialog asks and the new token is
+ * cached for it. Other backends/entry points keep the global-token behavior. */
+tr_portal_session_t *tr_portal_session_open(const char *display_id, bool show_cursor);
 tr_portal_session_t *tr_portal_session_open_virtual(bool show_cursor);
 tr_portal_session_t *tr_portal_session_ref(tr_portal_session_t *ps);
 void tr_portal_session_unref(tr_portal_session_t *ps);
@@ -76,6 +89,10 @@ void tr_portal_session_add_closed_cb(tr_portal_session_t *ps, tr_portal_closed_c
 void tr_portal_session_remove_closed_cb(tr_portal_session_t *ps, tr_portal_closed_cb cb, void *userdata);
 bool tr_portal_session_is_open(const tr_portal_session_t *ps);
 bool tr_portal_session_is_virtual(const tr_portal_session_t *ps);
+/* The wl_output name the stream was matched to (false until known) and the
+ * display the session was opened for ("" when unspecified). */
+bool tr_portal_session_actual_output(tr_portal_session_t *ps, char *out, size_t cap);
+const char *tr_portal_session_requested_display(const tr_portal_session_t *ps);
 const tr_portal_input_ops_t *tr_portal_session_input_ops(const tr_portal_session_t *ps);
 
 bool tr_portal_virtual_matches_output(const char *id);
