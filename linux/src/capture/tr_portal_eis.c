@@ -21,9 +21,12 @@ bool tr_portal_eis_open(tr_portal_session_t *ps) {
     ei_configure_name(ps->eis, "TailRemote");
     sd_bus_error err = SD_BUS_ERROR_NULL;
     sd_bus_message *reply = NULL;
+    /* Physical captures keep their input devices on a dedicated RemoteDesktop
+     * session; virtual captures share the one session. */
+    const char *handle = ps->input_handle[0] ? ps->input_handle : ps->session_handle;
     int r = sd_bus_call_method(ps->bus, TR_PORTAL_DEST, TR_PORTAL_PATH,
                                TR_PORTAL_IFACE_RD, "ConnectToEIS", &err, &reply,
-                               "oa{sv}", ps->session_handle, 0);
+                               "oa{sv}", handle, 0);
     sd_bus_error_free(&err);
     int fd = -1;
     if (r >= 0 && sd_bus_message_read(reply, "h", &fd) > 0)

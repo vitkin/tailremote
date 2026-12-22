@@ -48,6 +48,9 @@ struct tr_portal_session {
     bool revoked;
     bool closed_notified;
     char session_handle[256];
+    /* RemoteDesktop session carrying the input devices (physical captures
+     * use a dedicated one; "" when input is unavailable). */
+    char input_handle[256];
     char mapping_id[128];
     bool has_stream_pos;
     int32_t stream_x;

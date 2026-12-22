@@ -62,6 +62,12 @@ bool tr_portal_virtual_token_load(char *out, size_t cap);
 bool tr_portal_virtual_token_save(const char *token);
 void tr_portal_virtual_token_clear(void);
 
+/* Input-session (RemoteDesktop) restore token. */
+bool tr_portal_input_token_path(char *out, size_t cap);
+bool tr_portal_input_token_load(char *out, size_t cap);
+bool tr_portal_input_token_save(const char *token);
+void tr_portal_input_token_clear(void);
+
 bool tr_portal_parse_version(const char *str, int *major_out, int *minor_out);
 tr_portal_vdisp_caps_t tr_portal_eval_vdisp_caps(const char *xdg_current_desktop,
                                                  uint32_t available_source_types,

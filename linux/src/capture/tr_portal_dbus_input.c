@@ -21,11 +21,14 @@ static int portal_input_call(void *ctx, enum tr_portal_input op,
         r = tr_portal_eis_input(ps, op, x, y, code, state);
         goto done;
     }
-    if (!ps->bus) goto done;
+    if (!ps->input_handle[0] || !ps->bus) goto done;
     sd_bus_message *m = NULL;
+    /* The Notify* methods belong to the RemoteDesktop session carrying the
+     * input devices, not to the capture session. */
+    const char *in_handle = ps->input_handle[0] ? ps->input_handle : ps->session_handle;
     r = sd_bus_message_new_method_call(ps->bus, &m, TR_PORTAL_DEST, TR_PORTAL_PATH,
                                        TR_PORTAL_IFACE_RD, methods[op]);
-    if (r >= 0) r = sd_bus_message_append(m, "oa{sv}", ps->session_handle, 0);
+    if (r >= 0) r = sd_bus_message_append(m, "oa{sv}", in_handle, 0);
     if (r >= 0) {
         switch (op) {
         case TR_PORTAL_ABSOLUTE:

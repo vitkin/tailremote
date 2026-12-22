@@ -146,6 +146,47 @@ void tr_portal_token_refile(const char *from_display, const char *to_display) {
     }
 }
 
+bool tr_portal_input_token_path(char *out, size_t cap) {
+    if (!out || cap == 0) {
+        return false;
+    }
+    const char *override = getenv("TAILREMOTE_PORTAL_INPUT_TOKEN_PATH");
+    if (override && override[0]) {
+        int n = snprintf(out, cap, "%s", override);
+        return n > 0 && (size_t)n < cap;
+    }
+    char dir[PATH_MAX];
+    if (!tr_settings_config_dir(dir, sizeof(dir))) {
+        return false;
+    }
+    int n = snprintf(out, cap, "%s/portal_input_restore_token", dir);
+    return n > 0 && (size_t)n < cap;
+}
+
+bool tr_portal_input_token_load(char *out, size_t cap) {
+    char path[PATH_MAX];
+    if (!tr_portal_input_token_path(path, sizeof(path))) {
+        return false;
+    }
+    return tr_portal_token_load_at(path, out, cap);
+}
+
+bool tr_portal_input_token_save(const char *token) {
+    char path[PATH_MAX];
+    if (!tr_portal_input_token_path(path, sizeof(path))) {
+        return false;
+    }
+    return tr_portal_token_save_at(path, token);
+}
+
+void tr_portal_input_token_clear(void) {
+    char path[PATH_MAX];
+    if (!tr_portal_input_token_path(path, sizeof(path))) {
+        return;
+    }
+    tr_portal_token_clear_at(path);
+}
+
 #ifdef TAILREMOTE_HAS_SDBUS
 
 static atomic_uint_fast64_t g_req_seq = 1;
@@ -388,13 +429,14 @@ static bool portal_call_and_wait(sd_bus *bus, sd_bus_message *call,
     return ok;
 }
 
-static bool portal_step_create_session(sd_bus *bus, char *handle_out, size_t handle_cap) {
+static bool portal_step_create_session(sd_bus *bus, const char *iface,
+                                       char *handle_out, size_t handle_cap) {
     char req_tok[64];
     char sess_tok[64];
     char req_path[256];
     uint64_t seq = 0;
     sd_bus_message *m = NULL;
-    if (!portal_new_request(bus, "tr_req", TR_PORTAL_IFACE_RD, "CreateSession",
+    if (!portal_new_request(bus, "tr_req", iface, "CreateSession",
                             req_tok, sizeof(req_tok), req_path, sizeof(req_path), &m, &seq)) {
         return false;
     }
@@ -426,17 +468,23 @@ static bool portal_step_select_devices(sd_bus *bus, const char *session_handle,
                             req_tok, sizeof(req_tok), req_path, sizeof(req_path), &m, NULL)) {
         return false;
     }
+    /* Send both "devices" (portal spec) and "types" (what the KDE
+     * implementation reads); a KDE-only client sending just "devices" fails
+     * with "no devices to remotely control". */
+    const uint32_t dev_types = (uint32_t)(TR_PORTAL_DEV_KEYBOARD | TR_PORTAL_DEV_POINTER);
     int r = 0;
     if (restore_token && restore_token[0]) {
-        r = sd_bus_message_append(m, "oa{sv}", session_handle, 4,
+        r = sd_bus_message_append(m, "oa{sv}", session_handle, 5,
                                   "handle_token", "s", req_tok,
-                                  "types", "u", (uint32_t)(TR_PORTAL_DEV_KEYBOARD | TR_PORTAL_DEV_POINTER),
+                                  "devices", "u", dev_types,
+                                  "types", "u", dev_types,
                                   "persist_mode", "u", (uint32_t)TR_PORTAL_PERSIST_REVOKE,
                                   "restore_token", "s", restore_token);
     } else {
-        r = sd_bus_message_append(m, "oa{sv}", session_handle, 3,
+        r = sd_bus_message_append(m, "oa{sv}", session_handle, 4,
                                   "handle_token", "s", req_tok,
-                                  "types", "u", (uint32_t)(TR_PORTAL_DEV_KEYBOARD | TR_PORTAL_DEV_POINTER),
+                                  "devices", "u", dev_types,
+                                  "types", "u", dev_types,
                                   "persist_mode", "u", (uint32_t)TR_PORTAL_PERSIST_REVOKE);
     }
     if (r < 0) {
@@ -484,11 +532,58 @@ static bool portal_step_select_sources(sd_bus *bus, const char *session_handle,
     return portal_step_select_sources_mode(bus, session_handle, source_types, fallback);
 }
 
-static bool portal_step_start(sd_bus *bus, const char *session_handle, portal_resp_t *resp_out) {
+/* Physical capture SelectSources, in the exact shape the fork proved on this
+ * portal stack: scalar types, multiple=0, an explicit cursor mode,
+ * persist_mode=2, and the display's restore token. KWin shows the monitor
+ * picker at Start, not here. (Upstream's RemoteDesktop-hybrid session had
+ * its ScreenCast options ignored and granted every output.) */
+static bool portal_step_select_sources_sc(sd_bus *bus, const char *session_handle,
+                                          bool show_cursor, const char *restore_token) {
+    char req_tok[64];
+    char req_path[256];
+    uint32_t cursor_mode = show_cursor ? TR_PORTAL_CURSOR_EMBEDDED : TR_PORTAL_CURSOR_HIDDEN;
+    sd_bus_message *m = NULL;
+    if (!portal_new_request(bus, "tr_src", TR_PORTAL_IFACE_SC, "SelectSources",
+                            req_tok, sizeof(req_tok), req_path, sizeof(req_path), &m, NULL)) {
+        return false;
+    }
+    int r;
+    if (restore_token && restore_token[0]) {
+        r = sd_bus_message_append(m, "oa{sv}", session_handle, 6,
+                                  "handle_token", "s", req_tok,
+                                  "types", "u", TR_PORTAL_SRC_MONITOR,
+                                  "multiple", "b", 0,
+                                  "cursor_mode", "u", cursor_mode,
+                                  "persist_mode", "u", (uint32_t)TR_PORTAL_PERSIST_REVOKE,
+                                  "restore_token", "s", restore_token);
+    } else {
+        r = sd_bus_message_append(m, "oa{sv}", session_handle, 5,
+                                  "handle_token", "s", req_tok,
+                                  "types", "u", TR_PORTAL_SRC_MONITOR,
+                                  "multiple", "b", 0,
+                                  "cursor_mode", "u", cursor_mode,
+                                  "persist_mode", "u", (uint32_t)TR_PORTAL_PERSIST_REVOKE);
+    }
+    if (r < 0) {
+        sd_bus_message_unref(m);
+        return false;
+    }
+
+    portal_resp_t resp;
+    bool ok = portal_call_and_wait(bus, m, req_path, &resp, TR_PORTAL_STEP_TIMEOUT_MS);
+    sd_bus_message_unref(m);
+    return ok;
+}
+
+/* Start a portal session. Capture starts must yield a stream; the input
+ * (RemoteDesktop) session's Start carries no streams, so callers that only
+ * need the session running pass require_stream=false. */
+static bool portal_step_start(sd_bus *bus, const char *iface, const char *session_handle,
+                              portal_resp_t *resp_out, bool require_stream) {
     char req_tok[64];
     char req_path[256];
     sd_bus_message *m = NULL;
-    if (!portal_new_request(bus, "tr_start", TR_PORTAL_IFACE_RD, "Start",
+    if (!portal_new_request(bus, "tr_start", iface, "Start",
                             req_tok, sizeof(req_tok), req_path, sizeof(req_path), &m, NULL)) {
         return false;
     }
@@ -501,7 +596,7 @@ static bool portal_step_start(sd_bus *bus, const char *session_handle, portal_re
 
     bool ok = portal_call_and_wait(bus, m, req_path, resp_out, TR_PORTAL_START_TIMEOUT_MS);
     sd_bus_message_unref(m);
-    return ok && resp_out->has_stream;
+    return ok && (!require_stream || resp_out->has_stream);
 }
 
 static int portal_step_open_pw_remote(sd_bus *bus, const char *session_handle) {
@@ -531,6 +626,44 @@ static int portal_step_open_pw_remote(sd_bus *bus, const char *session_handle) {
     return dup_fd;
 }
 
+/* Input: a dedicated RemoteDesktop session, in the shape the fork's input
+ * portal proved (CreateSession / SelectDevices / Start on RemoteDesktop,
+ * then ConnectToEIS by the caller). Non-fatal: a failure degrades input,
+ * never blocks capture. */
+static bool portal_open_input_session(sd_bus *bus, char *handle_out, size_t handle_cap) {
+    char saved_token[TR_PORTAL_TOKEN_MAX];
+    bool has_token = tr_portal_input_token_load(saved_token, sizeof(saved_token));
+    char session_handle[256] = {0};
+    portal_resp_t start_resp;
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const char *tok = (attempt == 0 && has_token) ? saved_token : NULL;
+        session_handle[0] = '\0';
+        memset(&start_resp, 0, sizeof(start_resp));
+        if (!portal_step_create_session(bus, TR_PORTAL_IFACE_RD,
+                                        session_handle, sizeof(session_handle))) {
+            break;
+        }
+        if (portal_step_select_devices(bus, session_handle, tok) &&
+            portal_step_start(bus, TR_PORTAL_IFACE_RD, session_handle, &start_resp, false)) {
+            if (start_resp.restore_token[0]) {
+                (void)tr_portal_input_token_save(start_resp.restore_token);
+            }
+            snprintf(handle_out, handle_cap, "%s", session_handle);
+            return true;
+        }
+        (void)sd_bus_call_method(bus, TR_PORTAL_DEST, session_handle,
+                                 TR_PORTAL_IFACE_SESS, "Close", NULL, NULL, "");
+        if (!tok) {
+            break;
+        }
+        tr_portal_input_token_clear();
+        has_token = false;
+    }
+    fprintf(stderr, "[portal-input] input session unavailable; capture continues without it\n");
+    return false;
+}
+
 static int on_portal_session_closed(sd_bus_message *m, void *userdata, sd_bus_error *ret_err) {
     (void)m;
     (void)ret_err;
@@ -553,12 +686,11 @@ static uint64_t pack_stream_size(uint32_t w, uint32_t h) {
     return ((uint64_t)w << 32) | (uint64_t)h;
 }
 
-static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virtual_display,
-                                                     const char *display_id) {
+/* Virtual-display capture: one hybrid session as before (RemoteDesktop
+ * session with ScreenCast virtual sources bolted on, EIS input on it). */
+static tr_portal_session_t *portal_session_open_virtual_impl(bool show_cursor) {
 #ifndef TAILREMOTE_HAS_SDBUS
     (void)show_cursor;
-    (void)virtual_display;
-    (void)display_id;
     return NULL;
 #else
     sd_bus *bus = NULL;
@@ -566,24 +698,8 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
         return NULL;
     }
 
-    /* Physical captures with a requested display keep a per-display token;
-     * the global token silently restores whichever output it was minted
-     * for, which is not necessarily the one the host (or the viewer) asked
-     * for. Virtual displays keep their own token file. */
-    const bool per_display = !virtual_display && display_id && display_id[0];
     char saved_token[TR_PORTAL_TOKEN_MAX];
-    bool has_token;
-    if (virtual_display) {
-        has_token = tr_portal_virtual_token_load(saved_token, sizeof(saved_token));
-    } else if (per_display) {
-        has_token = tr_portal_token_load_for(display_id, saved_token, sizeof(saved_token));
-        fprintf(stderr, "[portal] capture %s: %s\n", display_id,
-                has_token ? "replaying its restore token"
-                          : "no restore token yet; the compositor will ask");
-    } else {
-        has_token = tr_portal_token_load(saved_token, sizeof(saved_token));
-    }
-    uint32_t source_types = virtual_display ? TR_PORTAL_SRC_VIRTUAL : TR_PORTAL_SRC_MONITOR;
+    bool has_token = tr_portal_virtual_token_load(saved_token, sizeof(saved_token));
     char session_handle[256] = {0};
     portal_resp_t start_resp;
     memset(&start_resp, 0, sizeof(start_resp));
@@ -593,12 +709,13 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
         const char *tok = (attempt == 0 && has_token) ? saved_token : NULL;
         session_handle[0] = '\0';
 
-        if (!portal_step_create_session(bus, session_handle, sizeof(session_handle))) {
+        if (!portal_step_create_session(bus, TR_PORTAL_IFACE_RD,
+                                        session_handle, sizeof(session_handle))) {
             break;
         }
         if (portal_step_select_devices(bus, session_handle, tok) &&
-            portal_step_select_sources(bus, session_handle, source_types, show_cursor) &&
-            portal_step_start(bus, session_handle, &start_resp)) {
+            portal_step_select_sources(bus, session_handle, TR_PORTAL_SRC_VIRTUAL, show_cursor) &&
+            portal_step_start(bus, TR_PORTAL_IFACE_RD, session_handle, &start_resp, true)) {
             ok = true;
             break;
         }
@@ -607,13 +724,7 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
         if (!tok) {
             break;
         }
-        if (virtual_display) {
-            tr_portal_virtual_token_clear();
-        } else if (per_display) {
-            tr_portal_token_clear_for(display_id);
-        } else {
-            tr_portal_token_clear();
-        }
+        tr_portal_virtual_token_clear();
         has_token = false;
     }
 
@@ -623,31 +734,11 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
     }
 
     if (start_resp.restore_token[0]) {
-        if (virtual_display) {
-            (void)tr_portal_virtual_token_save(start_resp.restore_token);
-        } else if (per_display) {
-            (void)tr_portal_token_save_for(display_id, start_resp.restore_token);
-        } else {
-            (void)tr_portal_token_save(start_resp.restore_token);
-        }
-    }
-
-    int pw_fd = -1;
-    if (!virtual_display) {
-        pw_fd = portal_step_open_pw_remote(bus, session_handle);
-        if (pw_fd < 0) {
-            (void)sd_bus_call_method(bus, TR_PORTAL_DEST, session_handle,
-                                     TR_PORTAL_IFACE_SESS, "Close", NULL, NULL, "");
-            sd_bus_unref(bus);
-            return NULL;
-        }
+        (void)tr_portal_virtual_token_save(start_resp.restore_token);
     }
 
     tr_portal_session_t *ps = (tr_portal_session_t *)calloc(1, sizeof(*ps));
     if (!ps) {
-        if (pw_fd >= 0) {
-            close(pw_fd);
-        }
         (void)sd_bus_call_method(bus, TR_PORTAL_DEST, session_handle,
                                  TR_PORTAL_IFACE_SESS, "Close", NULL, NULL, "");
         sd_bus_unref(bus);
@@ -659,10 +750,149 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
     pthread_mutex_init(&ps->cb_mu, NULL);
     pthread_mutex_init(&ps->monitor_join_mu, NULL);
     atomic_init(&ps->open, true);
-    ps->is_virtual = virtual_display;
+    ps->is_virtual = true;
     atomic_init(&ps->monitor_stop, false);
     ps->monitor_wake_fd = -1;
     snprintf(ps->session_handle, sizeof(ps->session_handle), "%s", session_handle);
+    snprintf(ps->mapping_id, sizeof(ps->mapping_id), "%s", start_resp.mapping_id);
+    ps->has_stream_pos = start_resp.has_pos;
+    ps->stream_x = start_resp.pos_x;
+    ps->stream_y = start_resp.pos_y;
+    ps->pw_fd = -1;
+    ps->stream_node_id = start_resp.stream_node_id;
+    atomic_init(&ps->stream_size_packed,
+                pack_stream_size(start_resp.stream_w, start_resp.stream_h));
+    ps->bus = bus;
+
+    (void)sd_bus_match_signal(ps->bus, &ps->closed_slot, TR_PORTAL_DEST,
+                              ps->session_handle, TR_PORTAL_IFACE_SESS, "Closed",
+                              on_portal_session_closed, ps);
+    while (sd_bus_process(ps->bus, NULL) > 0) {
+    }
+    if (!atomic_load(&ps->open)) {
+        tr_portal_session_unref(ps);
+        return NULL;
+    }
+
+    if (!tr_portal_eis_open(ps)) {
+        tr_portal_session_unref(ps);
+        return NULL;
+    }
+    tr_portal_monitor_start(ps);
+    return ps;
+#endif
+}
+
+/* Physical capture: a pure ScreenCast session for the stream plus a
+ * dedicated RemoteDesktop session (with EIS) for input -- the fork's
+ * proven shape. Upstream's RemoteDesktop-hybrid single session had its
+ * ScreenCast options ignored by KWin and granted every output. */
+static tr_portal_session_t *portal_session_open_physical(bool show_cursor,
+                                                         const char *display_id) {
+#ifndef TAILREMOTE_HAS_SDBUS
+    (void)show_cursor;
+    (void)display_id;
+    return NULL;
+#else
+    sd_bus *bus = NULL;
+    if (sd_bus_open_user(&bus) < 0 || !bus) {
+        return NULL;
+    }
+
+    /* Physical captures with a requested display keep a per-display token;
+     * the global token silently restores whichever output it was minted
+     * for, which is not necessarily the one the host (or the viewer) asked
+     * for. */
+    const bool per_display = display_id && display_id[0];
+    char saved_token[TR_PORTAL_TOKEN_MAX];
+    bool has_token;
+    if (per_display) {
+        has_token = tr_portal_token_load_for(display_id, saved_token, sizeof(saved_token));
+        fprintf(stderr, "[portal] capture %s: %s\n", display_id,
+                has_token ? "replaying its restore token"
+                          : "no restore token yet; the compositor will ask");
+    } else {
+        has_token = tr_portal_token_load(saved_token, sizeof(saved_token));
+    }
+
+    char session_handle[256] = {0};
+    portal_resp_t start_resp;
+    memset(&start_resp, 0, sizeof(start_resp));
+
+    bool ok = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const char *tok = (attempt == 0 && has_token) ? saved_token : NULL;
+        session_handle[0] = '\0';
+        memset(&start_resp, 0, sizeof(start_resp));
+
+        if (!portal_step_create_session(bus, TR_PORTAL_IFACE_SC,
+                                        session_handle, sizeof(session_handle))) {
+            break;
+        }
+        if (portal_step_select_sources_sc(bus, session_handle, show_cursor, tok) &&
+            portal_step_start(bus, TR_PORTAL_IFACE_SC, session_handle, &start_resp, true)) {
+            ok = true;
+            break;
+        }
+        (void)sd_bus_call_method(bus, TR_PORTAL_DEST, session_handle,
+                                 TR_PORTAL_IFACE_SESS, "Close", NULL, NULL, "");
+        if (!tok) {
+            break;
+        }
+        if (per_display) {
+            tr_portal_token_clear_for(display_id);
+        } else {
+            tr_portal_token_clear();
+        }
+        has_token = false;
+    }
+
+    if (!ok) {
+        sd_bus_unref(bus);
+        return NULL;
+    }
+    if (start_resp.restore_token[0]) {
+        if (per_display) {
+            (void)tr_portal_token_save_for(display_id, start_resp.restore_token);
+        } else {
+            (void)tr_portal_token_save(start_resp.restore_token);
+        }
+    }
+
+    int pw_fd = portal_step_open_pw_remote(bus, session_handle);
+    if (pw_fd < 0) {
+        (void)sd_bus_call_method(bus, TR_PORTAL_DEST, session_handle,
+                                 TR_PORTAL_IFACE_SESS, "Close", NULL, NULL, "");
+        sd_bus_unref(bus);
+        return NULL;
+    }
+
+    char input_handle[256] = {0};
+    bool have_input = portal_open_input_session(bus, input_handle, sizeof(input_handle));
+
+    tr_portal_session_t *ps = (tr_portal_session_t *)calloc(1, sizeof(*ps));
+    if (!ps) {
+        close(pw_fd);
+        (void)sd_bus_call_method(bus, TR_PORTAL_DEST, session_handle,
+                                 TR_PORTAL_IFACE_SESS, "Close", NULL, NULL, "");
+        if (have_input) {
+            (void)sd_bus_call_method(bus, TR_PORTAL_DEST, input_handle,
+                                     TR_PORTAL_IFACE_SESS, "Close", NULL, NULL, "");
+        }
+        sd_bus_unref(bus);
+        return NULL;
+    }
+    ps->base.ops = &tr_portal_sdbus_input_ops;
+    atomic_init(&ps->refcount, 1);
+    pthread_mutex_init(&ps->mu, NULL);
+    pthread_mutex_init(&ps->cb_mu, NULL);
+    pthread_mutex_init(&ps->monitor_join_mu, NULL);
+    atomic_init(&ps->open, true);
+    ps->is_virtual = false;
+    atomic_init(&ps->monitor_stop, false);
+    ps->monitor_wake_fd = -1;
+    snprintf(ps->session_handle, sizeof(ps->session_handle), "%s", session_handle);
+    snprintf(ps->input_handle, sizeof(ps->input_handle), "%s", input_handle);
     snprintf(ps->mapping_id, sizeof(ps->mapping_id), "%s", start_resp.mapping_id);
     if (per_display) {
         snprintf(ps->requested_display, sizeof(ps->requested_display), "%s", display_id);
@@ -686,9 +916,8 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
         return NULL;
     }
 
-    if (virtual_display && !tr_portal_eis_open(ps)) {
-        tr_portal_session_unref(ps);
-        return NULL;
+    if (have_input && !tr_portal_eis_open(ps)) {
+        fprintf(stderr, "[portal-input] ConnectToEIS failed; input falls back to portal Notify* calls\n");
     }
     tr_portal_monitor_start(ps);
     return ps;
@@ -696,11 +925,11 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
 }
 
 tr_portal_session_t *tr_portal_session_open(const char *display_id, bool show_cursor) {
-    return portal_session_open_impl(show_cursor, false, display_id);
+    return portal_session_open_physical(show_cursor, display_id);
 }
 
 tr_portal_session_t *tr_portal_session_open_virtual(bool show_cursor) {
-    return portal_session_open_impl(show_cursor, true, NULL);
+    return portal_session_open_virtual_impl(show_cursor);
 }
 
 void tr_portal_session_set_actual_output(tr_portal_session_t *ps, const char *name) {
@@ -753,6 +982,10 @@ void tr_portal_session_close(tr_portal_session_t *ps) {
     bool was_revoked = ps->revoked;
     if (was_open && !was_revoked) {
 #ifdef TAILREMOTE_HAS_SDBUS
+        if (ps->bus && ps->input_handle[0]) {
+            (void)sd_bus_call_method(ps->bus, TR_PORTAL_DEST, ps->input_handle,
+                                     TR_PORTAL_IFACE_SESS, "Close", NULL, NULL, "");
+        }
         if (ps->bus && ps->session_handle[0]) {
             (void)sd_bus_call_method(ps->bus, TR_PORTAL_DEST, ps->session_handle,
                                      TR_PORTAL_IFACE_SESS, "Close", NULL, NULL, "");

@@ -397,10 +397,62 @@ static void test_match_output(void) {
     TR_CHECK(tr_portal_match_output(outs, 0, "eDP-1", false, 0, 0) == -1);
 }
 
+static void test_input_restore_token(void) {
+    char tmpdir[] = "/tmp/tr-portal-tok-inp-XXXXXX";
+    TR_CHECK(mkdtemp(tmpdir) != NULL);
+
+    char inp_path[512];
+    snprintf(inp_path, sizeof(inp_path), "%s/portal_input_restore_token", tmpdir);
+    TR_CHECK(setenv("TAILREMOTE_PORTAL_INPUT_TOKEN_PATH", inp_path, 1) == 0);
+
+    char out[256] = {0};
+    TR_CHECK(tr_portal_input_token_path(out, sizeof(out)));
+    TR_CHECK(strcmp(out, inp_path) == 0);
+    TR_CHECK(!tr_portal_input_token_load(out, sizeof(out)));
+
+    TR_CHECK(tr_portal_input_token_save("input-token-123"));
+
+    struct stat st;
+    TR_CHECK(stat(inp_path, &st) == 0);
+    TR_CHECK((st.st_mode & 0777) == 0600);
+
+    memset(out, 0, sizeof(out));
+    TR_CHECK(tr_portal_input_token_load(out, sizeof(out)));
+    TR_CHECK(strcmp(out, "input-token-123") == 0);
+
+    /* The capture tokens live in their own files and are unaffected. */
+    char cap_path[512];
+    snprintf(cap_path, sizeof(cap_path), "%s/portal_restore_token", tmpdir);
+    TR_CHECK(setenv("TAILREMOTE_PORTAL_TOKEN_PATH", cap_path, 1) == 0);
+    TR_CHECK(tr_portal_token_save("capture-token-456"));
+    memset(out, 0, sizeof(out));
+    TR_CHECK(tr_portal_token_load(out, sizeof(out)));
+    TR_CHECK(strcmp(out, "capture-token-456") == 0);
+    memset(out, 0, sizeof(out));
+    TR_CHECK(tr_portal_input_token_load(out, sizeof(out)));
+    TR_CHECK(strcmp(out, "input-token-123") == 0);
+
+    tr_portal_input_token_clear();
+    TR_CHECK(!tr_portal_input_token_load(out, sizeof(out)));
+    memset(out, 0, sizeof(out));
+    TR_CHECK(tr_portal_token_load(out, sizeof(out)));
+    TR_CHECK(strcmp(out, "capture-token-456") == 0);
+
+    char lock_path[520];
+    snprintf(lock_path, sizeof(lock_path), "%s.lock", inp_path);
+    (void)unlink(lock_path);
+    snprintf(lock_path, sizeof(lock_path), "%s.lock", cap_path);
+    (void)unlink(lock_path);
+    (void)rmdir(tmpdir);
+    unsetenv("TAILREMOTE_PORTAL_INPUT_TOKEN_PATH");
+    unsetenv("TAILREMOTE_PORTAL_TOKEN_PATH");
+}
+
 int main(void) {
     test_restore_token_persistence();
     test_virtual_restore_token_isolation();
     test_per_display_restore_token();
+    test_input_restore_token();
     test_match_output();
     test_pipewire_format_and_layout();
     test_portal_input_release();
