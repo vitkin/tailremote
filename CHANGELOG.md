@@ -3,6 +3,14 @@
 All notable changes to TailRemote are documented in this file.
 Each release section is the single source of truth for GitHub Release notes (extracted via `python3 scripts/extract-changelog.py <version>`).
 
+## v2.4.0+kde1 (2026-12-22)
+
+### KDE / Ubuntu release line on upstream v2.4.0
+- **Fixed: portal capture honored only the compositor's first grant, not the requested display.** Upstream v2.4.0 ran physical captures in one hybrid RemoteDesktop+ScreenCast session whose ScreenCast options KWin ignored, so the stream spanned every monitor (all 3 displays on a multi-monitor desktop, downscaled by the capture fit) regardless of the viewer's selection. This release restores the proven split: a **pure ScreenCast capture session** (monitor picker at `Start`, per-display restore tokens, `persist_mode=2`) plus a **dedicated RemoteDesktop input session** (`SelectDevices` -> `ConnectToEIS`/libei; input failure is non-fatal). Virtual-display captures keep upstream's flow.
+- **Per-display restore tokens and actual-output tracking**: tokens are cached per display (`portal_restore_token.<display>`); when the compositor grants a different output than requested, the token is re-filed under the granted display and the mismatch is logged. `/api/sessions/<id>/stats` reports `requestedDisplay`/`actualDisplay`.
+- **Stream diagnostics carried over from the v2.2.0+kde3 line**: per-session capture/encode counters, the stream watchdog (health logging, wedged-encoder detection and recreation), and portal PipeWire stream statistics.
+- **Ubuntu / Kubuntu packaging**: `.deb` per architecture built on Ubuntu 24.04 (serves 24.04 and 26.04), the one-line installer with SHA-256 verification (`install-ubuntu.sh`), and the tag-triggered release workflow with provenance attestations (`.github/workflows/ubuntu-packages.yml`).
+
 ## v2.4.0 (2026-12-21)
 
 > Native apps for iPad, Android, Desktop & Steam Deck: [tailremote.com/apps](https://tailremote.com/apps/) (feedback: [#179](https://github.com/LewisOrton/tailremote/issues/179)).
