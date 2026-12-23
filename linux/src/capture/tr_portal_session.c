@@ -947,6 +947,20 @@ void tr_portal_session_set_actual_output(tr_portal_session_t *ps, const char *na
     pthread_mutex_unlock(&ps->mu);
 }
 
+void tr_portal_session_set_logical_rect(tr_portal_session_t *ps,
+                                        int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (!ps || w <= 0 || h <= 0) {
+        return;
+    }
+    pthread_mutex_lock(&ps->mu);
+    ps->logical_x = (double)x;
+    ps->logical_y = (double)y;
+    ps->logical_w = (double)w;
+    ps->logical_h = (double)h;
+    ps->has_logical_rect = true;
+    pthread_mutex_unlock(&ps->mu);
+}
+
 bool tr_portal_session_actual_output(tr_portal_session_t *ps, char *out, size_t cap) {
     if (!ps || !out || cap == 0) {
         return false;

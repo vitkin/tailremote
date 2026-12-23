@@ -59,6 +59,11 @@ struct tr_portal_session {
      * wl_output name the stream was matched to (monitor thread). */
     char requested_display[64];
     char actual_output[64];
+    /* Logical (compositor coordinate space) rect of the captured output,
+     * resolved by the monitor thread; used to map absolute pointer input
+     * into the right EIS region. */
+    bool has_logical_rect;
+    double logical_x, logical_y, logical_w, logical_h;
     struct ei *eis;
     struct ei_device *eis_devices[TR_EIS_DEVICE_COUNT];
     tr_xkb_t eis_xkb;
@@ -103,6 +108,8 @@ bool tr_portal_token_save_at(const char *path, const char *token);
 void tr_portal_token_clear_at(const char *path);
 
 void tr_portal_session_set_actual_output(tr_portal_session_t *ps, const char *name);
+void tr_portal_session_set_logical_rect(tr_portal_session_t *ps,
+                                        int32_t x, int32_t y, int32_t w, int32_t h);
 void tr_portal_token_refile(const char *from_display, const char *to_display);
 
 void tr_portal_monitor_start(tr_portal_session_t *ps);

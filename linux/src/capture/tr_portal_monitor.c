@@ -184,6 +184,9 @@ static void mon_sync_logical_size(wl_mon_t *mon) {
         tr_portal_session_set_logical_size(mon->ps,
                                            (uint32_t)matched->logical_w,
                                            (uint32_t)matched->logical_h);
+        tr_portal_session_set_logical_rect(mon->ps,
+                                           matched->logical_x, matched->logical_y,
+                                           matched->logical_w, matched->logical_h);
     }
     if (matched && matched->name[0]) {
         tr_portal_session_set_actual_output(mon->ps, matched->name);

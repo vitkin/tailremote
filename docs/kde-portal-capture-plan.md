@@ -428,7 +428,11 @@ The fix (commit `388f2a8`) restores the fork's proven topology inside upstream's
   (`devices` + `types`, `persist_mode=2`, its own input restore token in
   `portal_input_restore_token`)/`Start`, then `ConnectToEIS` for libei input. Input
   failure is non-fatal: capture continues and the `Notify*` fallback targets the input
-  session. The monitor thread already polls the EIS fd.
+  session. The monitor thread already polls the EIS fd. KWin's dedicated RD session
+  exposes one EIS region per output with an **empty `mapping_id`**, so absolute
+  pointer coordinates map onto the captured output's logical rect (from the monitor
+  thread's `wl_output`/xdg-output match), falling back to the matching `mapping_id`
+  region or region 0.
 - **Virtual-display captures keep upstream's hybrid flow** unchanged.
 - Per-display restore tokens (`portal_restore_token.<display>`) plus actual-output
   tracking: the monitor thread matches the stream to a `wl_output` and re-files a

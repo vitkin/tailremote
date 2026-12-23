@@ -36,13 +36,72 @@ bool tr_portal_eis_open(tr_portal_session_t *ps) {
     return ei_setup_backend_fd(ps->eis, fd) == 0;
 }
 
-static struct ei_region *mapped_region(tr_portal_session_t *ps, struct ei_device *device) {
+/* Pick the EIS region that represents the captured output. KWin leaves
+ * mapping_id empty on dedicated RemoteDesktop sessions (its regions are just
+ * the per-output logical rects of the desktop), so also match the logical
+ * rect the monitor thread resolved for the captured output. */
+static struct ei_region *region_for_capture(tr_portal_session_t *ps,
+                                            struct ei_device *device) {
+    struct ei_region *first = NULL;
     for (size_t i = 0;; ++i) {
         struct ei_region *region = ei_device_get_region(device, i);
-        if (!region) return NULL;
+        if (!region) break;
+        if (!first) first = region;
         const char *id = ei_region_get_mapping_id(region);
-        if (id && strcmp(id, ps->mapping_id) == 0) return region;
+        if (ps->mapping_id[0] && id && id[0] && strcmp(id, ps->mapping_id) == 0) {
+            return region;
+        }
     }
+    if (ps->has_logical_rect) {
+        for (size_t i = 0;; ++i) {
+            struct ei_region *region = ei_device_get_region(device, i);
+            if (!region) break;
+            double rx = (double)ei_region_get_x(region);
+            double ry = (double)ei_region_get_y(region);
+            double rw = (double)ei_region_get_width(region);
+            double rh = (double)ei_region_get_height(region);
+            if (fabs(rx - ps->logical_x) < 0.5 && fabs(ry - ps->logical_y) < 0.5 &&
+                fabs(rw - ps->logical_w) < 0.5 && fabs(rh - ps->logical_h) < 0.5) {
+                return region;
+            }
+            if (rx <= ps->logical_x + 0.5 && ry <= ps->logical_y + 0.5 &&
+                rx + rw >= ps->logical_x + ps->logical_w - 0.5 &&
+                ry + rh >= ps->logical_y + ps->logical_h - 0.5) {
+                return region;
+            }
+        }
+    }
+    return first;
+}
+
+/* Absolute-pointer target rect in compositor/EIS logical coordinates: the
+ * captured output's own rect when it lies inside the chosen region (handles
+ * both per-output regions and a single whole-desktop region), otherwise the
+ * region's rect. */
+static bool absolute_mapping_rect(tr_portal_session_t *ps, struct ei_device *device,
+                                  double *out_x, double *out_y,
+                                  double *out_w, double *out_h) {
+    struct ei_region *region = region_for_capture(ps, device);
+    if (!region) return false;
+    double rx = (double)ei_region_get_x(region);
+    double ry = (double)ei_region_get_y(region);
+    double rw = (double)ei_region_get_width(region);
+    double rh = (double)ei_region_get_height(region);
+    if (ps->has_logical_rect &&
+        ps->logical_x >= rx - 0.5 && ps->logical_y >= ry - 0.5 &&
+        ps->logical_x + ps->logical_w <= rx + rw + 0.5 &&
+        ps->logical_y + ps->logical_h <= ry + rh + 0.5) {
+        rx = ps->logical_x;
+        ry = ps->logical_y;
+        rw = ps->logical_w;
+        rh = ps->logical_h;
+    }
+    if (rw <= 0.0 || rh <= 0.0) return false;
+    *out_x = rx;
+    *out_y = ry;
+    *out_w = rw;
+    *out_h = rh;
+    return true;
 }
 
 static void load_keymap(tr_portal_session_t *ps, struct ei_device *device) {
@@ -88,7 +147,7 @@ void tr_portal_eis_dispatch(tr_portal_session_t *ps) {
             break;
         case EI_EVENT_DEVICE_RESUMED: {
             bool absolute = ei_device_has_capability(device, EI_DEVICE_CAP_POINTER_ABSOLUTE);
-            bool matches = absolute && mapped_region(ps, device);
+            bool matches = absolute && region_for_capture(ps, device);
             bool retained = false;
             for (size_t i = 0; i < TR_EIS_DEVICE_COUNT; ++i) {
                 if (!ei_device_has_capability(device, capabilities[i])) continue;
@@ -213,12 +272,11 @@ int tr_portal_eis_input(tr_portal_session_t *ps, enum tr_portal_input op,
     case TR_PORTAL_ABSOLUTE: {
         uint32_t w, h;
         tr_portal_session_stream_size(ps, &w, &h);
-        struct ei_region *region = mapped_region(ps, device);
-        if (!w || !h || !region) return -1;
-        double rw = ei_region_get_width(region), rh = ei_region_get_height(region);
-        double rx = ei_region_get_x(region) + fmax(0, fmin(x / w * rw, rw - 1));
-        double ry = ei_region_get_y(region) + fmax(0, fmin(y / h * rh, rh - 1));
-        ei_device_pointer_motion_absolute(device, rx, ry);
+        double rx, ry, rw, rh;
+        if (!w || !h || !absolute_mapping_rect(ps, device, &rx, &ry, &rw, &rh)) return -1;
+        double ax = rx + fmax(0, fmin(x / w * rw, rw - 1));
+        double ay = ry + fmax(0, fmin(y / h * rh, rh - 1));
+        ei_device_pointer_motion_absolute(device, ax, ay);
         break;
     }
     case TR_PORTAL_RELATIVE: ei_device_pointer_motion(device, x, y); break;
