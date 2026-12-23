@@ -332,10 +332,15 @@ bool tr_portal_virtual_is_id(const char *id) {
 }
 
 bool tr_portal_virtual_matches_output(const char *id) {
+    if (!id || !id[0]) {
+        return false;
+    }
     pthread_mutex_lock(&g_vdisp_mu);
     tr_portal_session_t *ps = g_portal_vdisp.session;
-    bool matches = id && ps && tr_portal_session_is_open(ps) &&
-                   ps->mapping_id[0] && strcmp(id, ps->mapping_id) == 0;
+    bool open = ps && tr_portal_session_is_open(ps);
+    bool matches = open &&
+                   ((ps->mapping_id[0] && strcmp(id, ps->mapping_id) == 0) ||
+                    strncmp(id, "Virtual-", 8) == 0);
     pthread_mutex_unlock(&g_vdisp_mu);
     return matches;
 }

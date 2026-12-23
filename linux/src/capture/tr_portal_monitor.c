@@ -176,14 +176,30 @@ static void mon_sync_logical_size(wl_mon_t *mon) {
         if (idx >= 0) {
             matched = &mon->entries[slots[idx]];
             mon->matched_global_name = matched->global_name;
+        } else if (mon->ps->is_virtual) {
+            /* KWin's portal virtual source creates a real wl_output named
+             * "Virtual-…"; its stream has no mapping_id and may lack a
+             * position, so identify it by that name. */
+            for (int i = 0; i < TR_PORTAL_MAX_OUTPUTS; ++i) {
+                const wl_mon_entry_t *e = &mon->entries[i];
+                if (!e->used) continue;
+                if (strncmp(e->name, "Virtual-", 8) == 0 ||
+                    strncmp(e->xdg_name, "Virtual-", 8) == 0) {
+                    matched = &mon->entries[i];
+                    mon->matched_global_name = matched->global_name;
+                    break;
+                }
+            }
         }
     }
 
     if (matched && matched->has_logical_size &&
         matched->logical_w > 0 && matched->logical_h > 0) {
-        tr_portal_session_set_logical_size(mon->ps,
-                                           (uint32_t)matched->logical_w,
-                                           (uint32_t)matched->logical_h);
+        if (!mon->ps->is_virtual) {
+            tr_portal_session_set_logical_size(mon->ps,
+                                               (uint32_t)matched->logical_w,
+                                               (uint32_t)matched->logical_h);
+        }
         tr_portal_session_set_logical_rect(mon->ps,
                                            matched->logical_x, matched->logical_y,
                                            matched->logical_w, matched->logical_h);
@@ -427,9 +443,7 @@ static void *portal_monitor_thread_main(void *arg) {
     tr_portal_session_t *ps = (tr_portal_session_t *)arg;
     wl_mon_t wl;
     memset(&wl, 0, sizeof(wl));
-    if (!ps->is_virtual) {
-        wl_monitor_init(&wl, ps);
-    }
+    wl_monitor_init(&wl, ps);
 
     while (!atomic_load(&ps->monitor_stop) && atomic_load(&ps->open)) {
         int eis_fd = -1;
